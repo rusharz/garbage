@@ -1,0 +1,320 @@
+/// Draws the screen: a bar of blood across the top that runs down over the list.
+namespace garbage
+
+priv const NIGHT: u32 = 0x140A0B
+priv const BLOOD: u32 = 0xA80F22
+priv const FRESH: u32 = 0xF0384E
+priv const CLOT: u32 = 0x3D1118
+priv const BONE: u32 = 0xEFE2DA
+priv const ASH: u32 = 0xA58783
+priv const RUST: u32 = 0xE59A48
+priv const CRYPT: u32 = 0x22100F
+
+priv fn ink(fg: u32, bg: u32) -> terminal.Style { terminal.style_fg_bg(terminal.hex_color(fg), terminal.hex_color(bg)) }
+priv fn bold(fg: u32, bg: u32) -> terminal.Style { terminal.style_full(terminal.hex_color(fg), terminal.hex_color(bg), terminal.ATTR_BOLD) }
+priv fn fill(mut g: terminal.Grid, x: u64, y: u64, w: u64, h: u64, bg: u32) { terminal.clear_rect(mut g, terminal.rect(x, y, w, h), ink(bg, bg)) }
+
+/// Draws `s` in at most `w` cells and returns where it ended. File names can hold anything, so
+/// what a terminal would obey is taken out.
+priv fn text(mut g: terminal.Grid, x: u64, y: u64, w: u64, s: str, st: terminal.Style) -> u64 {
+    if y >= g.rows || x >= g.cols || w == 0 { return x }
+    let safe = if terminal.has_term_hazard(s) { terminal.sanitize(s) } else { s.clone() }
+    let room = std.num.min(w, g.cols - x)
+    if safe.str_width() <= room { return terminal.put_str_clipped(mut g, x, y, room, safe, st) }
+    let end = terminal.put_str_clipped(mut g, x, y, less(room, 1), safe, st)
+    terminal.put_str_clipped(mut g, end, y, 1, "…", st)
+}
+
+/// Draws `s` so that it ends before `right`.
+priv fn text_to(mut g: terminal.Grid, right: u64, y: u64, w: u64, s: str, st: terminal.Style) {
+    let n = std.num.min(s.str_width(), w)
+    let _ = text(mut g, less(right, n), y, n, s, st)
+}
+
+priv fn App.zone(mut a: App, x: u64, y: u64, w: u64, hit: Hit) { a.zones.push(Zone { x, y, w, hit }) }
+
+priv const TURN: [str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"]
+
+pub fn App.draw(mut a: App, mut g: terminal.Grid) {
+    a.zones = []
+    terminal.hide_cursor(mut g)
+    fill(mut g, 0, 0, g.cols, g.rows, NIGHT)
+    a.draw_bar(mut g)
+    if g.rows < 10 || g.cols < 50 { let _ = text(mut g, 1, 2, less(g.cols, 2), "Make this window a little larger", ink(BONE, NIGHT)); return }
+    a.draw_summary(mut g)
+    a.draw_list(mut g)
+    a.draw_details(mut g)
+    a.draw_keys(mut g)
+    if a.help { a.draw_help(mut g) } else if a.dialog.clone() is .Some(d) { a.draw_dialog(mut g, d) }
+}
+
+priv fn App.draw_bar(mut a: App, mut g: terminal.Grid) {
+    fill(mut g, 0, 0, g.cols, 1, BLOOD)
+    let x = text(mut g, 1, 0, 9, "garbage", bold(BONE, BLOOD)) + 2
+    let unused: u64 = 0
+    for p in a.packages { if !(a.verdict(p) is .Keep) { unused += 1 } }
+    let junk: u64 = 0
+    for j in a.junk { junk += j.size }
+    let gap: (u64, u64) = (0, 0)
+    for (t, name) in [
+        (Tab.Packages, " 1 Packages ${a.packages.len()} "), (Tab.Unused, " 2 Unused $unused ")
+        (Tab.Clean, if junk > 0 { " 3 Clean ${size_text(junk)} " } else { " 3 Clean " })
+    ] {
+        let on = a.tab == t
+        let end = text(mut g, x, 0, less(g.cols, x), name, if on { bold(FRESH, NIGHT) } else { ink(BONE, BLOOD) })
+        if on { gap = (x, end) }
+        a.zone(x, 0, end - x, .Tab(t))
+        x = end + 1
+    }
+    if a.disk_size > 0 {
+        let s = "${size_text(a.disk_free)} free of ${size_text(a.disk_size)}"
+        if x + s.len() + 1 < g.cols { text_to(mut g, g.cols - 1, 0, s.len(), s, ink(BONE, BLOOD)) }
+    }
+    if g.rows < 2 { return }
+    // The drips keep their places, and part around the open tab.
+    for c in 0..g.cols {
+        if c >= gap.0 && c < gap.1 { continue }
+        let k = (c * c * 31 + c * 17 + c / 3) % 23
+        let drop = if k < 3 { "█" } else if k < 6 { "▌" } else if k < 15 { "▀" } else { "" }
+        if drop.len() > 0 { let _ = text(mut g, c, 1, 1, drop, ink(BLOOD, NIGHT)) }
+    }
+}
+
+priv fn App.draw_summary(mut a: App, mut g: terminal.Grid) {
+    let y: u64 = 2
+    let (some, size) = a.picked()
+    let right = g.cols - 1
+    if some.len() > 0 {
+        let s = "${some.len()} selected, ${size_text(size)}"
+        text_to(mut g, right, y, s.len(), s, bold(FRESH, NIGHT))
+        right = less(right, s.len() + 2)
+    }
+    if a.typing || a.filter.len() > 0 {
+        let x = text(mut g, 1, y, 8, "Filter: ", ink(ASH, NIGHT))
+        let end = text(mut g, x, y, less(right, x), a.filter, bold(BONE, NIGHT))
+        if a.typing { terminal.set_cursor(mut g, end, y, true) }
+        let _ = text(mut g, end + 2, y, less(right, end + 2), if a.lines.len() == 0 { "nothing matches" } else { "" }, ink(ASH, NIGHT))
+        return
+    }
+    let total: u64 = 0
+    let s = match a.tab {
+        .Packages => {
+            let news: u64 = 0
+            for p in a.packages { total += p.size; if p.next.len() > 0 { news += 1 } }
+            let up = if !a.updates_known { "${TURN[a.spin % 8]} checking for updates" } else if a.updates_failed { "could not check for updates (r tries again)" } else if news == 0 { "up to date" } else { count_text(news, "update", "updates") }
+            let by = match a.sort { .Name => "name", .Size => "size", .Used => "last use" }
+            if a.updates_only { "$up only" } else { "${size_text(total)} installed · $up · by $by" }
+        }
+        .Unused => {
+            for l in a.lines { if l is .Item(i) { total += a.packages[i].size } }
+            if !a.watched { "This disk does not record when files are opened (noatime), so only orphans are listed" }
+            else { "${size_text(total)} in packages nothing needs and nobody opened for ${a.limit} days" }
+        }
+        .Clean => {
+            if a.cleaning > 0 { "${TURN[a.spin % 8]} cleaning, ${count_text(a.cleaning, "item", "items")} to go" }
+            else if a.looks > 0 { "${TURN[a.spin % 8]} looking through the whole computer" }
+            else { "Nothing is deleted until you confirm it" }
+        }
+    }
+    let _ = text(mut g, 1, y, less(right, 1), s, ink(ASH, NIGHT))
+}
+
+/// Why a package is, or is not, taken for unused: in few words.
+fn App.why(a: App, p: Package) -> str {
+    match a.verdict(p) {
+        .Orphan => return "left behind"
+        .BusyOrphan(d) => return "left behind, opened ${ago(d)}"
+        .Never(d) => return "never opened in ${days_text(d)}"
+        .Idle(d) => return "opened ${ago(d)}"
+        .Keep => ()
+    }
+    if p.source == .Runtime { return "used by flatpaks" }
+    if p.need == .Needed { return "needed by others" }
+    match p.used { .Opened(t) => "opened ${ago(days_between(t, a.now))}", .Never => "not opened yet", .Unknown => "" }
+}
+
+priv fn App.draw_list(mut a: App, mut g: terminal.Grid) {
+    let room = a.room()
+    if a.lines.len() == 0 {
+        let s = if a.filter.len() > 0 { "" } else {
+            match a.tab { .Packages => if a.updates_only { "No updates here. Press o to see every package." } else { "" }, .Unused => "Nothing here. Everything you have is in use.", .Clean => if a.looks > 0 { "" } else { "Nothing left to clean." } }
+        }
+        let _ = text(mut g, 3, 4, less(g.cols, 4), s, ink(BONE, NIGHT))
+    }
+    let bar = a.lines.len() > room
+    let wide = g.cols - 1
+    for k in 0..std.num.min(room, less(a.lines.len(), a.top)) {
+        let at = a.top + k
+        let y = 3 + k
+        match a.lines[at] {
+            .Head(h) => {
+                let size: u64 = 0
+                for j in a.junk { if j.group == h { size += j.size } }
+                let x = text(mut g, 1, y, less(wide, 13), h.title(), bold(FRESH, NIGHT))
+                let _ = text(mut g, x + 2, y, less(wide, x + 14), h.about(), ink(ASH, NIGHT))
+                text_to(mut g, wide - 1, y, 10, size_text(size), ink(ASH, NIGHT))
+            }
+            .Item(i) => {
+                let here = at == a.at
+                let bg = if here { CLOT } else { NIGHT }
+                if here { fill(mut g, 0, y, wide, 1, CLOT); let _ = text(mut g, 0, y, 1, "▌", ink(FRESH, CLOT)) }
+                a.zone(0, y, wide, .Row(at))
+                let on = a.is_marked(i)
+                let _ = text(mut g, 1, y, 3, if on { "[x]" } else { "[ ]" }, if on { bold(FRESH, bg) } else { ink(ASH, bg) })
+                a.zone(0, y, 5, .Box(at))
+                if a.tab == .Clean { a.draw_junk(mut g, y, wide, i, bg) } else { a.draw_package(mut g, y, wide, i, bg) }
+            }
+        }
+    }
+    if bar {
+        let n = a.lines.len()
+        let size = std.num.max(room * room / n, 1)
+        let from = a.top * (room - size) / std.num.max(n - room, 1)
+        for k in 0..room { let _ = text(mut g, g.cols - 1, 3 + k, 1, if k >= from && k < from + size { "┃" } else { "│" }, ink(if k >= from && k < from + size { BLOOD } else { CLOT }, NIGHT)) }
+    }
+}
+
+priv fn App.draw_junk(a: App, mut g: terminal.Grid, y: u64, wide: u64, i: u64, bg: u32) {
+    let j: view Junk = a.junk[i]
+    let name = std.num.min(less(wide, 16) / 2, 44)
+    let _ = text(mut g, 5, y, name, j.title, ink(BONE, bg))
+    let _ = text(mut g, 6 + name, y, less(wide, name + 18), j.note, ink(ASH, bg))
+    text_to(mut g, wide - 1, y, 10, size_text(j.size), ink(if j.size >= 1024 * 1024 * 1024 { RUST } else { BONE }, bg))
+}
+
+priv fn App.draw_package(a: App, mut g: terminal.Grid, y: u64, wide: u64, i: u64, bg: u32) {
+    let p: view Package = a.packages[i]
+    // From the right: size, reason, source, and the version where there is room.
+    let right = wide - 1
+    text_to(mut g, right, y, 10, size_text(p.size), ink(if p.size >= 1024 * 1024 * 1024 { RUST } else { BONE }, bg))
+    // The name comes first: in a narrow window the reason shrinks and the source goes.
+    let source: u64 = if wide >= 76 { 9 } else { 0 }
+    let reason = std.num.min(33, less(right, 11 + source + 5 + 21))
+    let why = less(right, 11 + reason)
+    let quiet = a.verdict(p) is .Keep | .BusyOrphan(_)
+    let _ = text(mut g, why, y, less(reason, 1), a.why(p), ink(if quiet { ASH } else { RUST }, bg))
+    let from = less(why, source)
+    let _ = text(mut g, from, y, less(source, 1), p.source.label(), ink(ASH, bg))
+    let room = less(from, 6)
+    if room < 44 {
+        let end = text(mut g, 5, y, room, p.name, ink(BONE, bg))
+        if p.next.len() > 0 && end + 2 < from { let _ = text(mut g, end + 1, y, 1, "↑", bold(FRESH, bg)) }
+        return
+    }
+    let name = std.num.min(room / 2, 36)
+    let _ = text(mut g, 5, y, name, p.name, ink(BONE, bg))
+    let x = text(mut g, 6 + name, y, less(room, name + 1), p.version, ink(ASH, bg))
+    if p.next.len() > 0 { let _ = text(mut g, x, y, less(from, x + 1), " → ${p.next}", ink(FRESH, bg)) }
+}
+
+/// Three lines about the row under the cursor.
+priv fn App.draw_details(a: App, mut g: terminal.Grid) {
+    let y = g.rows - 5
+    let w = less(g.cols, 2)
+    for x in 0..g.cols { let _ = text(mut g, x, y, 1, "─", ink(CLOT, NIGHT)) }
+    let .Some(i) = a.current() else { return }
+    if a.tab == .Clean {
+        let j: view Junk = a.junk[i]
+        let how = match j.act {
+            .Erase(p) => p.clone()
+            .Trash(p) => p.clone()
+            .Ask(v) => std.text.join(v, " ")
+            .Tool(v) => std.text.join(v, " ")
+        }
+        let _ = text(mut g, 1, y + 1, w, j.title, bold(BONE, NIGHT))
+        let _ = text(mut g, 1, y + 2, w, how, ink(ASH, NIGHT))
+        let _ = text(mut g, 1, y + 3, w, match j.act {
+            .Trash(_) => "Goes to the trash. Your own file: look before you agree."
+            .Ask(_) => "Runs in the terminal and asks for your password."
+            _ => if j.easy { "Deleted for good. It is made again when needed." } else { "Deleted for good, and not quick to get back. \"Select all\" leaves it out." }
+        }, ink(ASH, NIGHT))
+        return
+    }
+    let p: view Package = a.packages[i]
+    let x = text(mut g, 1, y + 1, w, p.name, bold(BONE, NIGHT))
+    x = text(mut g, x + 1, y + 1, less(w, x), p.version, ink(ASH, NIGHT))
+    if p.next.len() > 0 { let _ = text(mut g, x, y + 1, less(w, x), " → ${p.next}", ink(FRESH, NIGHT)) }
+    let _ = text(mut g, 1, y + 2, w, p.about, ink(ASH, NIGHT))
+    let since = days_between(p.installed, a.now)
+    let reason = match a.verdict(p) {
+        .Orphan => "Came along for another package that no longer needs it."
+        .BusyOrphan(d) => "Nothing needs it, but it was opened ${ago(d)}. To keep it: sudo pacman -D --asexplicit ${p.name}"
+        .Never(_) => "None of its programs were opened since it was installed or updated ${ago(since)}."
+        .Idle(d) => "Last opened ${ago(d)}. Nothing else needs it."
+        .Keep => if p.need == .Orphan { "Nothing needs it." } else if p.need == .Needed { "Other packages need it." } else if is_system(p.name) { "Part of the system, so never offered as unused." }
+            else if p.used is .Unknown { "It has no program to open, so there is no telling whether it is used." } else { "" }
+    }
+    let _ = text(mut g, 1, y + 3, w, reason, ink(ASH, NIGHT))
+}
+
+priv fn App.draw_keys(a: App, mut g: terminal.Grid) {
+    let y = g.rows - 1
+    fill(mut g, 0, y, g.cols, 1, CRYPT)
+    if a.toast.len() > 0 { let _ = text(mut g, 1, y, less(g.cols, 2), a.toast, bold(RUST, CRYPT)); return }
+    let keys: Vec<(str, str)> = if a.typing { [("enter", "done"), ("esc", "clear")] } else {
+        match a.tab {
+            .Packages => [("space", "select"), ("d", "remove"), ("u", "update"), ("U", "update all"), ("o", "only updates"), ("/", "filter"), ("s", "sort"), ("?", "help"), ("q", "quit")]
+            .Unused => [("space", "select"), ("a", "all"), ("d", "remove"), ("t", "days"), ("/", "filter"), ("s", "sort"), ("?", "help"), ("q", "quit")]
+            .Clean => [("space", "select"), ("a", "all"), ("d", "clean"), ("r", "look again"), ("/", "filter"), ("?", "help"), ("q", "quit")]
+        }
+    }
+    let x: u64 = 1
+    for (k, what) in keys {
+        if x + k.len() + what.len() + 1 >= g.cols { break }
+        x = text(mut g, x, y, 8, k, bold(FRESH, CRYPT)) + 1
+        x = text(mut g, x, y, 20, what, ink(BONE, CRYPT)) + 2
+    }
+}
+
+/// Clears a framed box in the middle and returns its corner.
+priv fn frame(mut g: terminal.Grid, w: u64, h: u64, title: str) -> (u64, u64) {
+    let (x, y) = (less(g.cols, w) / 2, less(g.rows, h) / 2)
+    fill(mut g, x, y, w, h, CRYPT)
+    terminal.draw_box(mut g, terminal.rect(x, y, w, h), .Single, ink(BLOOD, CRYPT))
+    let _ = text(mut g, x + 2, y, less(w, 4), " $title ", bold(BONE, CRYPT))
+    (x, y)
+}
+
+priv fn App.draw_dialog(mut a: App, mut g: terminal.Grid, d: Dialog) {
+    a.zones = []
+    let w = std.num.min(g.cols - 4, 76)
+    let rows = std.num.clamp(d.lines.len(), 1, less(g.rows, 8))
+    let (x, y) = frame(mut g, w, rows + 5, d.title)
+    let top = std.num.min(d.top, less(d.lines.len(), rows))
+    if d.waits { let _ = text(mut g, x + 3, y + 2, w - 6, "${TURN[a.spin % 8]} asking pacman what goes with it", ink(ASH, CRYPT)) }
+    else { for k in 0..rows { if top + k < d.lines.len() { let _ = text(mut g, x + 3, y + 2 + k, w - 6, d.lines[top + k], ink(BONE, CRYPT)) } } }
+    let foot = y + rows + 3
+    if !d.waits && d.lines.len() > rows { let s = "${top + 1}-${top + rows} of ${d.lines.len()}"; text_to(mut g, x + w - 3, foot, s.len(), s, ink(ASH, CRYPT)) }
+    let at = x + 3
+    if !d.refused && !d.waits {
+        let yes = match d.plan { .Remove { .. } => " y  Remove ", .Run(_) => " y  Update ", .Clean(_) => " y  Clean " }
+        let end = text(mut g, at, foot, 14, yes, bold(BONE, BLOOD))
+        a.zone(at, foot, end - at, .Yes)
+        at = end + 2
+    }
+    let end = text(mut g, at, foot, 14, if d.refused { " esc  Close " } else { " esc  Cancel " }, ink(BONE, CLOT))
+    a.zone(at, foot, end - at, .No)
+}
+
+priv fn App.draw_help(a: App, mut g: terminal.Grid) {
+    let lines: Vec<(str, str)> = [
+        ("1 2 3, tab", "Packages, Unused, Clean")
+        ("arrows, j k", "move; page up and down, g and G for the ends")
+        ("space", "select a row and go to the next")
+        ("a", "select everything safe, or nothing")
+        ("d, enter", "remove or clean what is selected, or this row")
+        ("u / U", "update what is selected / the whole system")
+        ("o", "only show packages with an update")
+        ("s", "sort by name, size or last use")
+        ("t", "unused after 30, 60, 90 or 180 days")
+        ("/", "filter")
+        ("r", "read or look again")
+        ("q, ctrl+c", "quit")
+    ]
+    let w = std.num.min(g.cols - 2, 70)
+    let (x, y) = frame(mut g, w, std.num.min(lines.len() + 4, g.rows), "Keys")
+    for k in 0..lines.len() {
+        let _ = text(mut g, x + 3, y + 2 + k, 12, lines[k].0, bold(FRESH, CRYPT))
+        let _ = text(mut g, x + 17, y + 2 + k, w - 19, lines[k].1, ink(BONE, CRYPT))
+    }
+}

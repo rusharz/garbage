@@ -1,0 +1,548 @@
+/// The state of the app, and what each key and click does to it. Nothing here starts a process.
+namespace garbage
+
+@derive(Copy, Eq)
+pub enum Tab { Packages, Unused, Clean }
+
+@derive(Copy, Eq)
+pub enum Sort { Name, Size, Used }
+
+/// A line of the list.
+@derive(Copy, Eq)
+pub enum Line { Head(Group), Item(u64) }
+
+@derive(Eq)
+pub enum Plan {
+    /// Remove these pacman packages and Flatpak refs.
+    Remove { names: Vec<str>, refs: Vec<str> }
+    /// Run these in the terminal.
+    Run(Vec<Vec<str>>)
+    /// Clean these things, by their place in the list.
+    Clean(Vec<u64>)
+}
+
+pub struct Dialog {
+    pub title: str
+    pub lines: Vec<str>
+    pub plan: Plan
+    /// The preview that is still to come.
+    pub waits: bool = false
+    /// Set when it cannot be done; the lines say why.
+    pub refused: bool = false
+    pub top: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Hit { None, Tab(Tab), Row(u64), Box(u64), Yes, No }
+
+@derive(Copy)
+pub struct Zone { pub x: u64, pub y: u64, pub w: u64, pub h: u64 = 1, pub hit: Hit }
+
+pub struct App {
+    pub home: str
+    /// Seconds since 1970.
+    pub now: i64
+    pub cols: u64 = 80
+    pub rows: u64 = 24
+    pub tab: Tab = .Packages
+    pub packages: Vec<Package> = []
+    pub junk: Vec<Junk> = []
+    pub builds: Builds = Builds {}
+    pub lines: Vec<Line> = []
+    pub at: u64 = 0
+    pub top: u64 = 0
+    /// Marked packages by id, one set for each of the first two tabs.
+    pub marks: [Set<str>; 2]
+    pub filter: str = ""
+    pub typing: bool = false
+    pub sort: Sort = .Name
+    pub updates_only: bool = false
+    /// Days without use after which a package counts as unused.
+    pub limit: u64 = 60
+    pub watched: bool = true
+    pub updates_known: bool = false
+    pub updates_failed: bool = false
+    pub scanned: bool = false
+    /// Commands of the scan that have not answered.
+    pub looks: u64 = 0
+    /// Counts the scans, so that a late answer to an old one is dropped.
+    pub scans: u64 = 0
+    pub cleaning: u64 = 0
+    pub failed: Vec<str> = []
+    pub disk_free: u64 = 0
+    pub disk_size: u64 = 0
+    pub has_aur: bool = false
+    pub has_flatpak: bool = false
+    pub dialog: Option<Dialog> = .None
+    pub help: bool = false
+    pub toast: str = ""
+    pub zones: Vec<Zone> = []
+    pub wants: Vec<Want> = []
+    /// Commands for the terminal itself, which the main loop hands over.
+    pub handover: Vec<Vec<str>> = []
+    pub reload: bool = false
+    pub spin: u64 = 0
+    pub quit: bool = false
+    priv previews: u64 = 0
+}
+
+pub fn App.new(home: str, now: i64) -> App { App { home: home.clone(), now, marks: [Set.new<str>(), Set.new<str>()] } }
+
+pub fn App.say(mut a: App, s: str) { a.toast = s.clone() }
+
+pub fn App.set_packages(mut a: App, move list: Vec<Package>) {
+    // What updates bring is known already; it only goes away with the package or its version.
+    for p in mut list { for old in a.packages { if old.id == p.id && old.version == p.version { p.next = old.next.clone() } } }
+    a.packages = move list
+    for k in 0..2 {
+        let kept = Set.new<str>()
+        for p in a.packages { if a.marks[k].contains(p.id) { let _ = kept.insert(p.id.clone()) } }
+        a.marks[k] = move kept
+    }
+    a.refresh()
+}
+
+pub fn App.ask_updates(mut a: App) {
+    a.updates_known = false
+    a.wants.push(Want { task: .Disk, argv: ["df", "-B1", "--output=avail,size", a.home.clone()] })
+    // Its own database: checkupdates fails while a status bar runs it on the shared one.
+    a.wants.push(Want { task: .Updates, argv: ["env", "CHECKUPDATES_DB=${a.home}/.cache/garbage/", "checkupdates", "--nocolor"] })
+    if a.has_aur { a.wants.push(Want { task: .AurUpdates, argv: ["yay", "-Qua", "--color=never"] }) }
+    if a.has_flatpak { a.wants.push(Want { task: .FlatpakUpdates, argv: ["flatpak", "remote-ls", "--updates", "--columns=ref,version"] }) }
+}
+
+pub fn App.scan(mut a: App) needs { std.sys.Fs } {
+    if a.looks > 0 { a.say("Already looking"); return }
+    a.scanned = true
+    a.scans += 1
+    a.junk = []
+    a.builds = Builds {}
+    for w in scan_wants(a.home) { a.wants.push(Want { scan: a.scans, ..w.clone() }); a.looks += 1 }
+    a.refresh()
+}
+
+pub fn App.verdict(a: App, p: Package) -> Verdict { p.verdict(a.now, a.limit) }
+
+/// Whether "select all" takes this unused package: not one that was opened lately.
+priv fn App.is_idle(a: App, p: Package) -> bool { !(a.verdict(p) is .Keep | .BusyOrphan(_)) }
+
+/// Rebuilds the list that is shown and keeps the cursor on it.
+pub fn App.refresh(mut a: App) {
+    let word = a.filter.lower()
+    let out: Vec<Line> = []
+    if a.tab == .Clean {
+        for g in [Group.System, Group.Caches, Group.Builds, Group.Files] {
+            let some: Vec<u64> = []
+            for i in 0..a.junk.len() { if a.junk[i].group == g && (word.len() == 0 || "${a.junk[i].title} ${a.junk[i].note}".lower().contains(word)) { some.push(i) } }
+            if some.len() == 0 { continue }
+            some.sort_by({ (x: u64, y: u64) -> std.Ordering => a.junk[y].size.cmp(a.junk[x].size) })
+            out.push(.Head(g))
+            for i in some { out.push(.Item(i)) }
+        }
+    } else {
+        let some: Vec<u64> = []
+        for i in 0..a.packages.len() {
+            let p: view Package = a.packages[i]
+            if a.tab == .Unused && a.verdict(p) is .Keep { continue }
+            if a.tab == .Packages && a.updates_only && p.next.len() == 0 { continue }
+            if word.len() > 0 && !p.name.lower().contains(word) && !p.about.lower().contains(word) { continue }
+            some.push(i)
+        }
+        // The unused list starts with what frees the most.
+        let by: Sort = if a.tab == .Unused && a.sort == .Name { .Size } else { a.sort }
+        if by == .Size { some.sort_by({ (x: u64, y: u64) -> std.Ordering => a.packages[y].size.cmp(a.packages[x].size) }) }
+        if by == .Used { some.sort_by({ (x: u64, y: u64) -> std.Ordering => a.packages[x].last_seen().cmp(a.packages[y].last_seen()) }) }
+        for i in some { out.push(.Item(i)) }
+    }
+    a.lines = move out
+    a.settle(false)
+}
+
+/// The time a package was last known to be used, for sorting; unknown ones come last.
+priv fn Package.last_seen(p: Package) -> i64 { match p.used { .Opened(t) => t, .Never => p.installed, .Unknown => std.i64.MAX } }
+
+/// Rows of the list on the screen: without the bar, the drips, the heading, the details and the keys.
+pub fn App.room(a: App) -> u64 { std.num.max(less(a.rows, 8), 1) }
+
+/// Puts the cursor on an item, looking up or down from a heading, and scrolls to it.
+priv fn App.settle(mut a: App, up: bool) {
+    let n = a.lines.len()
+    if n == 0 { a.at = 0; a.top = 0; return }
+    a.at = std.num.min(a.at, n - 1)
+    if a.lines[a.at] is .Head(_) { if up && a.at > 0 { a.at -= 1 } else if a.at + 1 < n { a.at += 1 } }
+    let room = a.room()
+    if a.at < a.top { a.top = a.at }
+    // A heading stays in sight with its first item.
+    if a.top > 0 && a.top == a.at && a.lines[a.at - 1] is .Head(_) { a.top -= 1 }
+    if a.at >= a.top + room { a.top = a.at + 1 - room }
+    a.top = std.num.min(a.top, less(n, room))
+}
+
+priv fn App.move_by(mut a: App, by: i64) {
+    let to = std.num.max(a.at.to_i64() + by, 0).to_u64()
+    a.at = to
+    a.settle(by < 0)
+}
+
+pub fn App.show(mut a: App, t: Tab) needs { std.sys.Fs } {
+    if a.tab == t { return }
+    a.tab = t
+    a.filter = ""
+    a.typing = false
+    a.at = 0
+    a.top = 0
+    if t == .Clean && !a.scanned { a.scan() } else { a.refresh() }
+}
+
+pub fn App.current(a: App) -> Option<u64> {
+    if a.at >= a.lines.len() { return .None }
+    match a.lines[a.at] { .Item(i) => .Some(i), .Head(_) => .None }
+}
+
+priv fn App.set(a: App) -> u64 { if a.tab == .Unused { 1 } else { 0 } }
+
+pub fn App.is_marked(a: App, i: u64) -> bool { if a.tab == .Clean { a.junk[i].marked } else { a.marks[a.set()].contains(a.packages[i].id) } }
+
+priv fn App.toggle(mut a: App, i: u64) {
+    if a.tab == .Clean { a.junk[i].marked = !a.junk[i].marked; return }
+    let id = a.packages[i].id.clone()
+    let k = a.set()
+    if !a.marks[k].remove(id) { let _ = a.marks[k].insert(id) }
+}
+
+/// Marks everything shown that is fit for it, or clears the marks when all of that is marked.
+priv fn App.toggle_all(mut a: App) {
+    let fit: Vec<u64> = []
+    for l in a.lines {
+        let .Item(i) = l else { continue }
+        let ok = match a.tab { .Clean => a.junk[i].easy, .Unused => a.is_idle(a.packages[i]), .Packages => a.updates_only || a.filter.len() > 0 }
+        if ok { fit.push(i) }
+    }
+    if a.tab == .Packages && fit.len() == 0 { a.say("Filter the list first: selecting every package at once is never right"); return }
+    let all = true
+    for i in fit { if !a.is_marked(i) { all = false } }
+    if all {
+        for l in a.lines { if l is .Item(i) { if a.is_marked(i) { a.toggle(i) } } }
+        a.say("Nothing selected")
+        return
+    }
+    for i in fit { if !a.is_marked(i) { a.toggle(i) } }
+    let left = 0u64
+    for l in a.lines { if l is .Item(i) { if !a.is_marked(i) { left += 1 } } }
+    if left > 0 && a.tab != .Packages { a.say("Left out ${count_text(left, "item", "items")} to decide on yourself") }
+}
+
+/// The marked rows, and how many bytes they hold.
+pub fn App.picked(a: App) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = []
+    let size: u64 = 0
+    if a.tab == .Clean { for i in 0..a.junk.len() { if a.junk[i].marked { out.push(i); size += a.junk[i].size } } }
+    else { for i in 0..a.packages.len() { if a.is_marked(i) { out.push(i); size += a.packages[i].size } } }
+    (out, size)
+}
+
+/// The marked rows, or the one under the cursor when none is.
+priv fn App.subject(a: App) -> Vec<u64> {
+    let (some, _) = a.picked()
+    if some.len() > 0 { return some }
+    if a.current() is .Some(i) { [i] } else { [] }
+}
+
+priv fn App.ask_remove(mut a: App) {
+    let names: Vec<str> = []
+    let refs: Vec<str> = []
+    let lines: Vec<str> = []
+    for i in a.subject() {
+        let p: view Package = a.packages[i]
+        if p.source == .Flatpak || p.source == .Runtime { refs.push(p.id.clone()); lines.push("${p.name}  ${size_text(p.size)}") } else { names.push(p.id.clone()) }
+    }
+    let n = names.len() + refs.len()
+    if n == 0 { return }
+    let waits = names.len() > 0
+    if waits {
+        // pacman itself says what would go, with everything that only came along for these.
+        a.previews += 1
+        let argv: Vec<str> = ["env", "LC_ALL=C", "pacman", "-Rs", "--print", "--print-format", "%n %s", "--"]
+        for x in names { argv.push(x.clone()) }
+        a.wants.push(Want { task: .Preview(a.previews), argv })
+    }
+    a.dialog = .Some(Dialog { title: "Remove ${count_text(n, "package", "packages")}?", lines, plan: .Remove { names, refs }, waits })
+}
+
+/// Takes in what pacman said it would remove.
+priv fn App.previewed(mut a: App, ok: bool, text: str) {
+    let .Some(d) = std.mem.take(mut a.dialog) else { return }
+    d.waits = false
+    if !ok {
+        d.refused = true
+        d.title = "These cannot be removed"
+        d.lines = [l.trim() for l in text.lines()]
+        a.dialog = .Some(move d)
+        return
+    }
+    let asked: Vec<str> = if d.plan is .Remove { names, .. } { names.clone() } else { [] }
+    let total: u64 = 0
+    let extra: Vec<str> = []
+    let lines: Vec<str> = []
+    let all: Vec<(u64, str)> = []
+    for l in text.lines() {
+        let w = l.trim().split(" ")
+        if w.len() != 2 { continue }
+        all.push((std.num.parse_u64(w[1]) ?? continue, w[0].clone()))
+    }
+    all.sort_by({ (x: (u64, str), y: (u64, str)) -> std.Ordering => y.0.cmp(x.0) })
+    for (n, name) in all {
+        total += n
+        let shown = "$name  ${size_text(n)}${if is_system(name) { "  part of the system" } else { "" }}"
+        if asked.contains(name) { lines.push(shown) } else { extra.push(shown) }
+    }
+    if extra.len() > 0 {
+        lines.push("")
+        lines.push("And ${count_text(extra.len(), "package", "packages")} that only these needed:")
+        for x in extra { lines.push(x.clone()) }
+    }
+    for x in d.lines { lines.push(x.clone()) }
+    d.lines = move lines
+    if total > 0 { d.title = "${d.title}  ${size_text(total)}" }
+    a.dialog = .Some(move d)
+}
+
+priv fn App.upgrade_all(a: App) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [if a.has_aur { ["yay", "-Syu"] } else { ["sudo", "pacman", "-Syu"] }]
+    if a.has_flatpak { out.push(["flatpak", "update"]) }
+    out
+}
+
+priv fn App.ask_update(mut a: App, all: bool) {
+    let aur: Vec<str> = ["yay", "-S", "--"]
+    let flat: Vec<str> = ["flatpak", "update", "--"]
+    let repo: Vec<str> = []
+    let lines: Vec<str> = []
+    for i in if all { [] } else { a.subject() } {
+        let p: view Package = a.packages[i]
+        if p.next.len() == 0 { continue }
+        lines.push("${p.name}  ${p.version} → ${p.next}")
+        match p.source { .Aur => aur.push(p.id.clone()), .Flatpak | .Runtime => flat.push(p.id.clone()), .Repo => repo.push(p.name.clone()) }
+    }
+    if !all && lines.len() == 0 { a.say(if !a.updates_known { "Still checking for updates" } else if a.updates_failed { "The check for updates failed; press r to try again" } else { "Already up to date" }); return }
+    if all || repo.len() > 0 {
+        let shown: Vec<str> = []
+        if repo.len() > 0 {
+            shown.push("Arch only supports updating everything together: a single new")
+            shown.push("package can need libraries that the rest does not have yet.")
+            shown.push("")
+        }
+        let n: u64 = 0
+        for p in a.packages { if p.next.len() > 0 { n += 1; shown.push("${p.name}  ${p.version} → ${p.next}") } }
+        if n == 0 { shown.push(if a.updates_failed { "The check for updates failed, but it can be tried." } else if a.updates_known { "Nothing new was found, but it can be tried." } else { "The list of updates is not ready yet." }) }
+        a.dialog = .Some(Dialog { title: "Update the whole system?", lines: shown, plan: .Run(a.upgrade_all()) })
+        return
+    }
+    let runs: Vec<Vec<str>> = []
+    if aur.len() > 3 { runs.push(move aur) }
+    if flat.len() > 3 { runs.push(move flat) }
+    a.dialog = .Some(Dialog { title: "Update ${count_text(lines.len(), "package", "packages")}?", lines, plan: .Run(runs) })
+}
+
+priv fn App.ask_clean(mut a: App) {
+    if a.cleaning > 0 { a.say("Still cleaning"); return }
+    let some = a.subject()
+    if some.len() == 0 { return }
+    let size: u64 = 0
+    let lines: Vec<str> = []
+    for g in [Group.System, Group.Caches, Group.Builds, Group.Files] {
+        let first = true
+        for i in some {
+            let j: view Junk = a.junk[i]
+            if j.group != g { continue }
+            if first { if lines.len() > 0 { lines.push("") }; lines.push("${g.title()}: ${g.about()}"); first = false }
+            lines.push("  ${j.title}  ${size_text(j.size)}")
+            size += j.size
+        }
+    }
+    a.dialog = .Some(Dialog { title: "Clean ${count_text(some.len(), "item", "items")}?  ${size_text(size)}", lines, plan: .Clean(some.clone()) })
+}
+
+/// Does what the dialog asked about.
+priv fn App.agree(mut a: App) {
+    let .Some(d) = std.mem.take(mut a.dialog) else { return }
+    if d.waits { a.dialog = .Some(move d); return }
+    if d.refused { return }
+    match d.plan {
+        .Run(runs) => a.handover = runs.clone()
+        .Remove { names, refs } => {
+            if names.len() > 0 {
+                let argv: Vec<str> = ["sudo", "pacman", "-Rns", "--"]
+                for x in names { argv.push(x.clone()) }
+                a.handover.push(argv)
+            }
+            if refs.len() > 0 {
+                let argv: Vec<str> = ["flatpak", "uninstall", "--"]
+                for x in refs { argv.push(x.clone()) }
+                a.handover.push(argv)
+            }
+        }
+        .Clean(some) => {
+            a.failed = []
+            for i in some {
+                if i >= a.junk.len() { continue }
+                let j = a.junk[i].clone()
+                if j.act is .Ask(argv) { a.handover.push(argv.clone()); continue }
+                if j.quiet_command(a.home) is .Some(argv) { a.wants.push(Want { task: .Clean(j.title.clone()), argv }); a.cleaning += 1 }
+                else { a.failed.push(j.title.clone()) }
+            }
+            for j in mut a.junk { j.marked = false }
+        }
+    }
+}
+
+/// Takes in the end of a command.
+pub fn App.answer(mut a: App, r: Answer) needs { std.sys.Fs } {
+    match r.task {
+        .Disk => {
+            let last = ""
+            for l in r.text.lines() { if l.trim().len() > 0 { last = l.trim() } }
+            let n: Vec<u64> = []
+            for w in last.split(" ") { if w.len() > 0 { n.push(std.num.parse_u64(w) ?? 0) } }
+            if n.len() == 2 { a.disk_free = n[0]; a.disk_size = n[1] }
+        }
+        .Updates => {
+            a.updates_known = true
+            // checkupdates ends with 2 when there is nothing new; anything else is no answer at all.
+            a.updates_failed = r.code != 0 && r.code != 2
+            if a.updates_failed { return }
+            let m = parse_updates(r.text)
+            for p in mut a.packages { if p.source == .Repo { p.next = m.lookup(p.name) ?? "" } }
+            a.refresh()
+        }
+        .AurUpdates => {
+            let m = parse_updates(r.text)
+            for p in mut a.packages { if p.source == .Aur { p.next = m.lookup(p.name) ?? "" } }
+            a.refresh()
+        }
+        .FlatpakUpdates => {
+            let m = parse_flatpak_updates(r.text)
+            for p in mut a.packages { if p.source == .Flatpak || p.source == .Runtime { p.next = m.lookup(p.id) ?? "" } }
+            a.refresh()
+        }
+        .Preview(k) => if k == a.previews { a.previewed(r.ok(), r.text) }
+        .Scan(look) => {
+            if r.scan != a.scans { return }
+            a.looks = less(a.looks, 1)
+            let home = a.home.clone()
+            let now = a.now
+            let Finding { junk, wants } = read_look(look, r.text, home, now, mut a.builds)
+            // The row under the cursor stays there while others arrive.
+            let here: Option<u64> = if a.tab == .Clean && a.at > 1 { a.current() } else { .None }
+            for j in move junk { a.junk.push(j) }
+            for w in move wants { a.wants.push(Want { scan: a.scans, ..w }); a.looks += 1 }
+            a.refresh()
+            if here is .Some(i) { for k in 0..a.lines.len() { if a.tab == .Clean && a.lines[k] == .Item(i) { a.at = k } }; a.settle(false) }
+        }
+        .Clean(title) => {
+            a.cleaning = less(a.cleaning, 1)
+            if !r.ok() { a.failed.push(title.clone()) }
+            if a.cleaning == 0 { a.cleaned() }
+        }
+    }
+}
+
+/// Looks again after cleaning, so the list shows what is there and not what should be.
+pub fn App.cleaned(mut a: App) needs { std.sys.Fs } {
+    a.say(if a.failed.len() == 0 { "Cleaned" } else { "Could not fully clean ${std.text.join(a.failed, ", ")}" })
+    a.looks = 0
+    a.scan()
+    a.wants.push(Want { task: .Disk, argv: ["df", "-B1", "--output=avail,size", a.home.clone()] })
+}
+
+pub fn App.key(mut a: App, code: u32, mods: u8) needs { std.sys.Fs } {
+    a.toast = ""
+    if (mods & terminal.MOD_CTRL) != 0 { if code == 'c' { a.quit = true }; return }
+    if a.help { a.help = false; return }
+    if a.dialog.clone() is .Some(d) {
+        let k = d.clone()
+        if code == 'y' || code == 'Y' { a.agree() }
+        else if code == 'n' || code == 'N' || code == 'q' || code == terminal.KEY_ESCAPE { a.dialog = .None }
+        else if code == terminal.KEY_DOWN || code == 'j' { k.top = std.num.min(k.top + 1, less(k.lines.len(), 1)); a.dialog = .Some(k) }
+        else if code == terminal.KEY_UP || code == 'k' { k.top = less(k.top, 1); a.dialog = .Some(k) }
+        return
+    }
+    if a.typing {
+        if code == terminal.KEY_ENTER || code == terminal.KEY_DOWN { a.typing = false }
+        else if code == terminal.KEY_ESCAPE { a.typing = false; a.filter = ""; a.refresh() }
+        else if code == terminal.KEY_BACKSPACE { let end = a.filter.floor_char_boundary(less(a.filter.len(), 1)); a.filter = a.filter[..end].clone(); a.refresh() }
+        else if code >= 32 && !(code >= 0xE000 && code < 0xF900) { a.filter.push(std.text.from_scalar(code)); a.at = 0; a.top = 0; a.refresh() }
+        return
+    }
+    let page = a.room().to_i64()
+    if code == terminal.KEY_UP { a.move_by(-1); return }
+    if code == terminal.KEY_DOWN { a.move_by(1); return }
+    if code == terminal.KEY_PAGE_UP { a.move_by(-page); return }
+    if code == terminal.KEY_PAGE_DOWN { a.move_by(page); return }
+    if code == terminal.KEY_HOME { a.at = 0; a.settle(false); a.top = 0; return }
+    if code == terminal.KEY_END { a.at = a.lines.len(); a.settle(true); return }
+    if code == terminal.KEY_TAB { a.show(match a.tab { .Packages => .Unused, .Unused => .Clean, .Clean => .Packages }); return }
+    if code == terminal.KEY_ESCAPE { if a.filter.len() > 0 { a.filter = ""; a.refresh() }; return }
+    if code == terminal.KEY_DELETE || code == terminal.KEY_ENTER { a.act(); return }
+    match code {
+        'j' => a.move_by(1)
+        'k' => a.move_by(-1)
+        'g' => { a.at = 0; a.settle(false); a.top = 0 }
+        'G' => { a.at = a.lines.len(); a.settle(true) }
+        '1' => a.show(.Packages)
+        '2' => a.show(.Unused)
+        '3' => a.show(.Clean)
+        ' ' => if a.current() is .Some(i) { a.toggle(i); a.move_by(1) }
+        'a' => a.toggle_all()
+        'd' | 'x' => a.act()
+        'u' => if a.tab == .Clean { a.say("Updates are on the Packages tab") } else { a.ask_update(false) }
+        'U' => a.ask_update(true)
+        'o' => if a.tab == .Packages { a.updates_only = !a.updates_only; a.at = 0; a.top = 0; a.refresh() }
+        's' => if a.tab != .Clean {
+            a.sort = match a.sort { .Name => .Size, .Size => .Used, .Used => .Name }
+            if a.tab == .Unused && a.sort == .Name { a.sort = .Size }
+            a.at = 0; a.top = 0; a.refresh()
+        }
+        't' => if a.tab == .Unused {
+            a.limit = match a.limit { 30 => 60, 60 => 90, 90 => 180, _ => 30 }
+            // A mark on a row that has gone would remove something nobody sees.
+            a.marks[1] = Set.new<str>()
+            a.at = 0; a.top = 0; a.refresh()
+        }
+        'r' => if a.tab == .Clean { a.scan() } else { a.reload = true; a.ask_updates() }
+        '/' => a.typing = true
+        '?' => a.help = true
+        'q' => a.quit = true
+        _ => ()
+    }
+}
+
+/// Removes or cleans, by the tab.
+priv fn App.act(mut a: App) { if a.tab == .Clean { a.ask_clean() } else { a.ask_remove() } }
+
+pub fn App.mouse(mut a: App, kind: u8, button: u8, x: u64, y: u64) needs { std.sys.Fs } {
+    let by: i64 = if kind == terminal.MOUSE_SCROLL_UP { -3 } else if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { 0 }
+    if by != 0 {
+        if a.dialog.clone() is .Some(d) {
+            let k = d.clone()
+            k.top = std.num.min(std.num.max(k.top.to_i64() + by, 0).to_u64(), less(k.lines.len(), 1))
+            a.dialog = .Some(k)
+        } else { a.move_by(by) }
+        return
+    }
+    if kind != terminal.MOUSE_PRESS || button != 0 { return }
+    a.toast = ""
+    if a.help { a.help = false; return }
+    let hit: Hit = .None
+    for z in a.zones { if x >= z.x && x < z.x + z.w && y >= z.y && y < z.y + z.h { hit = z.hit } }
+    if a.dialog is .Some(_) {
+        if hit == .Yes { a.agree() } else if hit == .No { a.dialog = .None }
+        return
+    }
+    match hit {
+        .Tab(t) => a.show(t)
+        .Row(k) => { a.at = k; a.settle(false) }
+        .Box(k) => { a.at = k; if a.current() is .Some(i) { a.toggle(i) } }
+        _ => ()
+    }
+}

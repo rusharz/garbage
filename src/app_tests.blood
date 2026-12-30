@@ -1,0 +1,140 @@
+namespace garbage
+
+priv fn some(name: str, need: Need, days: i64) -> Package {
+    Package { id: name.clone(), name: name.clone(), version: "1-1", size: 1000, installed: NOW - 300 * DAY, need, used: .Opened(NOW - days * DAY) }
+}
+
+priv fn rig() -> App {
+    let a = App.new("/home/me", NOW)
+    a.cols = 100; a.rows = 30
+    a.set_packages([some("busy-orphan", .Orphan, 1), some("fresh", .Leaf, 2), some("idle", .Leaf, 200), some("needed", .Needed, 500), some("orphan", .Orphan, 300)])
+    a
+}
+
+priv fn screen(mut a: App) -> str {
+    let g = terminal.new_grid(a.cols, a.rows)
+    a.draw(mut g)
+    let s = ""
+    for y in 0..g.rows { for x in 0..g.cols { s.push(terminal.cell_text(g, x, y)) }; s.push("\n") }
+    s
+}
+
+test "select all takes unused packages but not an orphan in use" {
+    provide { std.sys.MemFs } {
+        let a = rig()
+        a.key('2', 0)
+        assert a.lines.len() == 3
+        a.key('a', 0)
+        assert a.marks[1].contains("idle") && a.marks[1].contains("orphan") && !a.marks[1].contains("busy-orphan")
+        a.key('d', 0)
+        assert a.wants.len() == 1 && a.wants[0].task == .Preview(1)
+        // No answer from pacman yet, so agreeing does nothing.
+        a.key('y', 0)
+        assert a.handover.len() == 0
+        a.answer(Answer { task: .Preview(1), text: "idle 1000\norphan 1000\nlibextra 500\n" })
+        let s = screen(mut a)
+        assert s.contains("Remove 2 packages?") && s.contains("libextra")
+        a.key('y', 0)
+        assert a.handover.len() == 1
+        assert a.handover[0].contains("idle") && a.handover[0].contains("orphan") && a.handover[0].len() == 6
+    }
+}
+
+test "what pacman refuses cannot be agreed to" {
+    provide { std.sys.MemFs } {
+        let a = rig()
+        a.key('d', 0)
+        a.answer(Answer { task: .Preview(1), code: 1, text: "error: removing it breaks dependency\n" })
+        assert screen(mut a).contains("cannot be removed")
+        a.key('y', 0)
+        assert a.handover.len() == 0 && a.dialog is .None
+    }
+}
+
+test "an answer to a cancelled question is dropped" {
+    provide { std.sys.MemFs } {
+        let a = rig()
+        a.key('d', 0)
+        a.key(terminal.KEY_ESCAPE, 0)
+        a.key(terminal.KEY_DOWN, 0)
+        a.key('d', 0)
+        a.answer(Answer { task: .Preview(1), text: "wrong 1\n" })
+        let .Some(d) = a.dialog.clone() else { assert false; return }
+        assert d.waits
+    }
+}
+
+test "changing the days forgets marks that may be out of sight" {
+    provide { std.sys.MemFs } {
+        let a = rig()
+        a.key('2', 0)
+        a.key('a', 0)
+        a.key('t', 0)
+        assert a.limit == 90 && a.marks[1].len() == 0
+    }
+}
+
+test "the whole package list is never selected at once" {
+    provide { std.sys.MemFs } { let a = rig(); a.key('a', 0); assert a.marks[0].len() == 0 }
+}
+
+test "a late answer to an old scan is dropped, and cancelling cleans nothing" {
+    provide { std.sys.MemFs } {
+        let a = rig()
+        a.key('3', 0)
+        let old = a.scans
+        a.looks = 0
+        a.key('r', 0)
+        a.wants = []
+        a.answer(Answer { task: .Scan(.Caches), scan: old, text: "9000000\t/home/me/.cache/old\0" })
+        assert a.junk.len() == 0
+        a.answer(Answer { task: .Scan(.Caches), scan: a.scans, text: "9000000\t/home/me/.cache/app\0009000000\t/home/me/.cache/huggingface\0" })
+        assert a.junk.len() == 2
+        a.key('a', 0)
+        assert a.junk[0].marked && !a.junk[1].marked
+        a.key('d', 0)
+        a.key(terminal.KEY_ESCAPE, 0)
+        assert a.wants.len() == 0 && a.cleaning == 0
+        a.key('d', 0)
+        a.key('y', 0)
+        assert a.cleaning == 1 && a.wants[0].argv.contains("/home/me/.cache/app")
+    }
+}
+
+test "a failed check is not called up to date" {
+    provide { std.sys.MemFs } {
+        let a = rig()
+        a.answer(Answer { task: .Updates, code: 1, text: "" })
+        let s = screen(mut a)
+        assert s.contains("could not check") && !s.contains("up to date")
+        a.answer(Answer { task: .Updates, code: 2, text: "" })
+        assert screen(mut a).contains("up to date")
+    }
+}
+
+test "draws at any size" {
+    provide { std.sys.MemFs } {
+        for (w, h) in [(1u64, 1u64), (20, 5), (50, 10), (80, 24), (200, 60)] {
+            let keys: Vec<u32> = ['1', '2', '3', '?', 'd']
+            for key in keys {
+                let a = rig()
+                a.cols = w; a.rows = h
+                a.refresh()
+                a.key(key, 0)
+                let _ = screen(mut a)
+            }
+        }
+    }
+}
+
+test "names stay readable in a narrow window" {
+    provide { std.sys.MemFs } {
+        for w in [50u64, 60, 80, 120] {
+            let a = rig()
+            a.cols = w
+            a.refresh()
+            a.key('2', 0)
+            assert screen(mut a).contains("busy-orphan")
+        }
+    }
+}

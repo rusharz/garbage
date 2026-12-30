@@ -1,0 +1,74 @@
+namespace garbage
+
+test "only caches and build folders in the home may be deleted for good" {
+    let home = "/home/me"
+    for p in ["/home/me/.cache/yay", "/home/me/.npm/_cacache", "/home/me/code/app/node_modules", "/home/me/code/app/target", "/home/me/code/web/.next"] { assert may_erase(p, home) }
+    for p in [
+        "", "/", "/home", "/home/me", "/home/me/", "/home/me/.cache", "/home/me/.cache/", "/home/me/.cache/a/b", "/home/me/.cache/..", "/home/me/.cache/."
+        "/home/me/Documents", "/home/me/.ssh", "/home/me/.config/app/target", "/home/me/target", "/home/me/code/../target", "/home/me/code//target"
+        "/home/meow/.cache/x", "/usr/lib/node_modules", "/etc", "relative/node_modules", "/home/me/.cache/bad\u{fffd}name"
+    ] { assert !may_erase(p, home) }
+    for h in ["", "/", "home"] { assert !may_erase("/.cache/x", h) }
+}
+
+test "a thing that may not be erased gives no command" {
+    let j = Junk { group: .Caches, title: "x", act: .Erase("/home/me/Documents") }
+    assert j.quiet_command("/home/me") is .None
+    j.act = .Erase("/home/me/.cache/x")
+    assert (j.quiet_command("/home/me") ?? []) == ["rm", "-rf", "--one-file-system", "--", "/home/me/.cache/x"]
+    j.act = .Trash("/home/me/film.mkv")
+    assert (j.quiet_command("/home/me") ?? []) == ["gio", "trash", "--", "/home/me/film.mkv"]
+}
+
+test "reads what paccache and du say" {
+    assert paccache_size("\n==> finished dry run: 306 candidates (disk space saved: 3.00 GiB)\n") == 3 * 1024 * 1024 * 1024
+    assert paccache_size("==> no candidate packages found for pruning\n") == 0
+    let d = parse_du("100\t/a b\0")
+    assert d.len() == 1 && d[0].0 == 100 && d[0].1 == "/a b"
+}
+
+test "costly caches are left out of select all" {
+    provide { std.sys.MemFs } {
+        let b = Builds {}
+        let f = read_look(.Caches, "9000000\t/home/me/.cache/yay\0009000000\t/home/me/.cache/huggingface\0005\t/home/me/.cache/tiny\0009000000\t/home/me/.local/share/Trash\000", "/home/me", 0, mut b)
+        assert f.junk.len() == 3
+        assert f.junk[0].easy && !f.junk[1].easy && !f.junk[2].easy
+        assert f.junk[2].act == .Tool(["gio", "trash", "--empty"])
+    }
+}
+
+test "only build folders of quiet projects are offered" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/me/old")?
+        std.sys.Fs.make_dir_all("/home/me/new")?
+        std.sys.Fs.make_dir_all("/home/me/art")?
+        std.sys.write_text("/home/me/old/package.json", "{}")?
+        std.sys.write_text("/home/me/new/Cargo.toml", "")?
+        let now = 1000 * DAY
+        let b = Builds {}
+        // `art/target` belongs to no Cargo project, so it is not a build folder at all.
+        let f = read_look(.Builds, "/home/me/old/node_modules\0/home/me/new/target\0/home/me/art/target\0", "/home/me", now, mut b)
+        assert f.wants.len() == 2
+        assert !f.wants[1].argv.contains("/home/me/art/target")
+        let sizes = read_look(.BuildSizes, "9000000\t/home/me/old/node_modules\0", "/home/me", now, mut b)
+        assert sizes.junk.len() == 0
+        b.sizes = .Some([(9000000, "/home/me/old/node_modules"), (9000000, "/home/me/new/target"), (9000000, "/home/me/lost/target")])
+        let r = read_look(.BuildAges, "${800 * DAY}.5\t/home/me/old\0${999 * DAY}.5\t/home/me/new\0", "/home/me", now, mut b)
+        assert r.junk.len() == 1
+        assert r.junk[0].act == .Erase("/home/me/old/node_modules")
+    }
+}
+
+test "old files go to the trash and are never picked for you" {
+    provide { std.sys.MemFs } {
+        let b = Builds {}
+        let f = read_look(.Files, "99999999\t0.5\t/home/me/a\tb.iso\0", "/home/me", 100 * DAY, mut b)
+        assert f.junk.len() == 1 && !f.junk[0].easy
+        assert f.junk[0].act == .Trash("/home/me/a\tb.iso")
+    }
+}
+
+test "other disks, without the system's own and without network drives" {
+    let m = "/dev/a / ext4 rw 0 0\n/dev/b /boot vfat rw 0 0\n/dev/c /mnt/my\\040disk ext4 rw 0 0\nnas:/x /mnt/nas nfs rw 0 0\nproc /proc proc rw 0 0\n"
+    assert other_disks(m) == ["/mnt/my disk"]
+}

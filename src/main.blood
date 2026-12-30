@@ -1,0 +1,147 @@
+/// The program: the terminal it runs in and the loop that feeds the app.
+namespace garbage
+
+priv const VERSION: str = "0.1.0"
+priv const USAGE: str = "garbage - see, update and remove packages, and clean what nobody uses
+
+  garbage            open the app
+  garbage --report   print what looks unused, and change nothing
+  garbage --version  print the version
+"
+
+priv fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn load(mut a: App) needs { std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.Clock } {
+    a.now = seconds()
+    a.watched = access_times_work(std.sys.Fs.read_text("/proc/mounts") ?? "")
+    a.set_packages(read_packages(a.home))
+}
+
+/// Gives the terminal to commands that ask questions, one after the other, and returns those that
+/// did not finish well.
+priv fn hand_over(runs: Vec<Vec<str>>) -> Vec<str> needs { std.sys.Process, std.sys.Stdio } {
+    let failed: Vec<str> = []
+    for argv in runs {
+        std.sys.Stdio.write_out("\n\x1b[1;31m$$ ${terminal.sanitize(std.text.join(argv, " "))}\x1b[0m\n") ?? ()
+        let raw: Vec<std.bytes.Bytes> = []
+        for w in argv { let b = std.bytes.Bytes.new(); b.push_str(w); raw.push(move b) }
+        let o = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        let said = try {
+            let e = std.sys.run_raw_inherit(std.sys.RawCommand.new(move raw), o)?
+            if e == (std.sys.Exit.Code { code: 0 }) { "" } else { "That did not finish: $e" }
+        } catch { std.sys.IoError { path, kind } => "Cannot run $path: $kind" }
+        if said.len() > 0 { failed.push(std.text.join(argv, " ")); std.sys.Stdio.write_out("\x1b[31m$said\x1b[0m\n") ?? () }
+    }
+    std.sys.Stdio.write_out("\nPress enter to go back to garbage. ") ?? ()
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut line, 1) ?? 0
+    failed
+}
+
+/// How long the loop sleeps while commands run, which is also the pace of the spinner.
+priv const BEAT_NS: i64 = 60_000_000
+
+/// Shows the app until it quits or has something for the terminal; `false` when there is no terminal.
+priv fn session(mut a: App, mut pool: Pool) -> bool needs {
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+} {
+    let h = terminal.Host.open()
+    if !h.is_tty() { let _ = h.close(); return false }
+    let size = h.size()
+    let u = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, std.num.max(size.ws_col, 1), std.num.max(size.ws_row, 1))
+    a.cols = size.ws_col.to_u64()
+    a.rows = size.ws_row.to_u64()
+    a.refresh()
+    let ch = terminal.WakeChannel.open()
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    let rev: u64 = 1
+    let dirty = true
+    while !a.quit && a.handover.len() == 0 {
+        if a.reload { a.reload = false; load(mut a); dirty = true }
+        for w in std.mem.take(mut a.wants) { pool.waiting.push(w.clone()) }
+        for r in pool.tick() { a.answer(r); dirty = true }
+        let busy = pool.busy() || a.wants.len() > 0
+        if busy { a.spin += 1; dirty = true }
+        // The terminal can also tell its size among the keys, and then the grid follows by itself.
+        if a.cols != u.grid.cols || a.rows != u.grid.rows { a.cols = u.grid.cols; a.rows = u.grid.rows; a.refresh(); dirty = true }
+        if dirty { a.draw(mut u.grid); rev += 1; dirty = false }
+        let bytes = u.present(rev)
+        if !h.show(mut u, bytes) { a.quit = true; break }
+        let due = u.wait_deadline(0)
+        let ns: i64 = if due == 0 { -1 } else { less(due, std.perf.now_ns()).to_i64() }
+        if busy && (ns < 0 || ns > BEAT_NS) { ns = BEAT_NS }
+        let got = ch.wait_host(mut h, -1, ns)
+        if got < 0 { a.quit = true; break }
+        if (got & terminal.WAIT_RESIZE) != 0 {
+            let s = h.size()
+            if s.ws_col > 0 && s.ws_row > 0 { u.fit(s.ws_col, s.ws_row) }
+        }
+        if (got & terminal.WAIT_INPUT) == 0 && due == 0 { continue }
+        let n = h.read(std.perf.now_ns(), mut buf)
+        if n < 0 { a.quit = true; break }
+        u.keys_from_host(h)
+        loop {
+            match u.read_event(buf.view_of()[..n.to_u64()]) {
+                .None => break
+                .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE { a.key(code, mods); dirty = true }
+                .Mouse { kind, button, col, row, .. } => if kind != terminal.MOUSE_MOVE { a.mouse(kind, button, col.to_u64(), row.to_u64()); dirty = true }
+                _ => ()
+            }
+        }
+    }
+    ch.close()
+    let _ = h.close()
+    true
+}
+
+priv fn run(home: str) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+} {
+    let a = App.new(home, seconds())
+    a.has_aur = std.sys.which("yay", .BinaryOnly) is .Some(_)
+    a.has_flatpak = std.sys.which("flatpak", .BinaryOnly) is .Some(_)
+    load(mut a)
+    a.ask_updates()
+    let pool = Pool.new()
+    let status: u8 = 0
+    loop {
+        if !session(mut a, mut pool) { std.sys.Stdio.eprintln("garbage: this needs a terminal; try garbage --report"); status = 1; break }
+        let runs = std.mem.take(mut a.handover)
+        if a.quit || runs.len() == 0 { break }
+        for f in hand_over(runs) { a.failed.push(f.clone()) }
+        load(mut a)
+        if a.tab == .Clean { if a.cleaning == 0 { a.cleaned() } } else { a.ask_updates() }
+    }
+    pool.close()
+    status
+}
+
+/// The unused packages as plain text, for a script or a look without the app.
+priv fn report(home: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    let a = App.new(home, seconds())
+    load(mut a)
+    a.tab = .Unused
+    a.refresh()
+    let out = ""
+    for l in a.lines {
+        let .Item(i) = l else { continue }
+        let p: view Package = a.packages[i]
+        out.push("${size_text(p.size)}\t${terminal.sanitize(p.name)}\t${p.source.label()}\t${a.why(p)}\n")
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+}
+
+fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.ends_with("/") && home.len() > 1 { home = home[..home.len() - 1].clone() }
+    match std.sys.Env.arg(0) ?? "" {
+        "" => ()
+        "--report" => { provide { std.os.Libc } { report(home) }; return 0 }
+        "--version" | "-V" => { std.sys.Stdio.write_out("garbage $VERSION\n") ?? (); return 0 }
+        "--help" | "-h" => { std.sys.Stdio.write_out(USAGE) ?? (); return 0 }
+        other => { std.sys.Stdio.eprintln("garbage: unknown option $other\n\n$USAGE"); return 2 }
+    }
+    if !home.starts_with("/") { std.sys.Stdio.eprintln("garbage: HOME is not set"); return 1 }
+    if !(std.sys.Fs.exists(PACMAN_DB) ?? false) { std.sys.Stdio.eprintln("garbage: there is no pacman here; it works on Arch Linux and its relatives"); return 1 }
+    provide { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } { run(home) }
+}

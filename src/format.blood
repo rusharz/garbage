@@ -1,0 +1,50 @@
+/// Sizes and ages as people say them.
+namespace garbage
+
+pub const DAY: i64 = 86_400
+
+/// `a - b`, or 0 where that would be negative.
+pub fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let unit: u64 = 1024
+    for name in ["KiB", "MiB", "GiB"] {
+        if bytes < unit * 1024 || name == "GiB" {
+            let tenths = bytes / (unit / 128) * 10 / 128
+            return if tenths >= 1000 { "${tenths / 10} $name" } else { "${tenths / 10}.${tenths % 10} $name" }
+        }
+        unit *= 1024
+    }
+    ""
+}
+
+/// Reads a size such as `26.9 MB` or `3.61 GiB`; 0 when it is none.
+pub fn parse_size(s: str) -> u64 {
+    let n = s.replace("\u{a0}", " ").trim()
+    let at = n.find(" ") ?? return 0
+    let value = std.num.parse_f64(n[..at]) ?? return 0
+    let unit: f64 = match n[at + 1..].trim() {
+        "B" | "bytes" => 1.0
+        "kB" | "KB" => 1000.0
+        "MB" => 1000000.0
+        "GB" => 1000000000.0
+        "KiB" => 1024.0
+        "MiB" => 1048576.0
+        "GiB" => 1073741824.0
+        "TiB" => 1099511627776.0
+        _ => return 0
+    }
+    (value * unit).to_u64()
+}
+
+/// Whole days from `then` to `now`, both in seconds.
+pub fn days_between(then: i64, now: i64) -> u64 { if now > then { ((now - then) / DAY).to_u64() } else { 0 } }
+
+pub fn days_text(days: u64) -> str {
+    if days == 1 { "1 day" } else if days < 60 { "$days days" } else if days < 730 { "${days / 30} months" } else { "${days / 365} years" }
+}
+
+pub fn ago(days: u64) -> str { if days == 0 { "today" } else { "${days_text(days)} ago" } }
+
+pub fn count_text(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }

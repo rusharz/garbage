@@ -1,0 +1,81 @@
+/// Whether a package is used, by when the kernel last saw its files opened.
+///
+/// pacman gives a new file the time of its installation as its access time. Linux then renews it
+/// when the file is read, at most once a day (`relatime`). So a program whose access time is still
+/// that of its installation was never started.
+namespace garbage
+
+/// The time after an installation in which its own hooks may read the new files.
+priv const SETTLE: i64 = 900
+/// Files of one package that are looked at; a game or an SDK can have a hundred thousand.
+priv const MOST_FILES: u64 = 400
+
+/// Whether opening this file, named as in pacman's database, means that its package is used.
+pub fn is_evidence(file: str) -> bool {
+    if file.ends_with("/") { return false }
+    if file.starts_with("usr/bin/") || file.starts_with("opt/") { return true }
+    if !file.starts_with("usr/lib") { return false }
+    file.ends_with(".so") || file.contains(".so.") || file.ends_with(".py") || file.ends_with(".pyc")
+}
+
+/// Whether the mount that holds `/usr` keeps access times, from the text of `/proc/mounts`.
+pub fn access_times_work(mounts: str) -> bool {
+    let root = true
+    let usr: Option<bool> = .None
+    for line in mounts.lines() {
+        let w = line.split(" ")
+        if w.len() < 4 { continue }
+        let keeps = !w[3].split(",").contains("noatime")
+        if w[1] == "/" { root = keeps } else if w[1] == "/usr" { usr = .Some(keeps) }
+    }
+    usr ?? root
+}
+
+priv fn access_time(path: str) -> Option<i64> needs { std.os.Libc } {
+    let st = std.os.lstat(path) ?? return .None
+    .Some(st.words[std.sys.stat_layout().atime_at])
+}
+
+pub fn judge(newest: Option<i64>, installed: i64) -> Use {
+    let .Some(t) = newest else { return .Unknown }
+    if t > installed + SETTLE { .Opened(t) } else { .Never }
+}
+
+/// Judges a package by the `files` list that pacman keeps for it.
+pub fn last_opened(files: str, installed: i64) -> Use needs { std.sys.Fs, std.os.Libc } {
+    let newest: Option<i64> = .None
+    let seen: u64 = 0
+    for f in files.lines() {
+        if !is_evidence(f) { continue }
+        let path = "/$f"
+        // A link is renewed by programs that only look at it. What it leads to counts.
+        if (std.sys.Fs.read_link(path) ?? "").len() > 0 { path = std.sys.Fs.resolve(path) ?? continue }
+        let t = access_time(path) ?? continue
+        if t > (newest ?? 0) { newest = .Some(t) }
+        seen += 1
+        if seen >= MOST_FILES { break }
+    }
+    judge(newest, installed)
+}
+
+/// Flatpak mounts applications read-only, which leaves access times alone. An application that
+/// runs writes in its own folder, so the newest change there tells when it did.
+pub fn flatpak_use(home: str, app: str) -> Use needs { std.sys.Fs } {
+    let top = "$home/.var/app/$app"
+    if !(std.sys.Fs.exists(top) ?? false) { return .Unknown }
+    let newest: i64 = 0
+    let level: Vec<str> = [top]
+    for _ in 0..4 {
+        let next: Vec<str> = []
+        for dir in level {
+            for e in std.sys.Fs.list(dir) ?? [] {
+                let path = std.path.join(dir, e.name)
+                let st = std.sys.Fs.stat(path) ?? continue
+                newest = std.num.max(newest, st.modified.ns / 1_000_000_000)
+                if e.kind == .Dir && next.len() < 300 { next.push(path) }
+            }
+        }
+        level = move next
+    }
+    if newest == 0 { .Unknown } else { .Opened(newest) }
+}

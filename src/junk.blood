@@ -1,0 +1,306 @@
+/// What can be cleaned away, how it is found, and what may be deleted at all.
+namespace garbage
+
+@derive(Copy, Eq)
+pub enum Group { System, Caches, Builds, Files }
+
+pub fn Group.title(g: Group) -> str {
+    match g { .System => "System leftovers", .Caches => "Caches", .Builds => "Build folders of quiet projects", .Files => "Big files nobody opens" }
+}
+
+pub fn Group.about(g: Group) -> str {
+    match g {
+        .System => "asks for your password"
+        .Caches => "deleted; programs make them again"
+        .Builds => "deleted; the next build makes them again"
+        .Files => "moved to the trash, so you can still get them back"
+    }
+}
+
+@derive(Eq)
+pub enum Act {
+    /// Deletes a folder that a program can make again.
+    Erase(str)
+    /// Moves a file of yours to the trash.
+    Trash(str)
+    /// Runs a tool in the terminal, where it can ask for a password.
+    Ask(Vec<str>)
+    /// Runs a tool in the background.
+    Tool(Vec<str>)
+}
+
+pub struct Junk {
+    pub group: Group
+    pub title: str
+    pub note: str = ""
+    pub size: u64 = 0
+    pub act: Act
+    /// Whether "select all" may take it: it comes back by itself at little cost.
+    pub easy: bool = true
+    pub marked: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Look { OldVersions, Leftovers, Logs, Caches, Builds, BuildAges, BuildSizes, Files }
+
+/// One command to run out of sight.
+@derive(Eq)
+pub enum Task {
+    Disk
+    Updates
+    AurUpdates
+    FlatpakUpdates
+    /// What removing would take along; the number tells an old answer from the awaited one.
+    Preview(u64)
+    Scan(Look)
+    Clean(str)
+}
+
+@derive(Eq)
+pub struct Want { pub task: Task, pub argv: Vec<str>, pub scan: u64 = 0 }
+
+/// Days without a change or a read after which a file or project counts as left alone.
+pub const QUIET_DAYS: u64 = 90
+priv const BIG_FILE: u64 = 50 * 1024 * 1024
+priv const SMALL: u64 = 1024 * 1024
+/// What cleaning the journal leaves.
+priv const JOURNAL_KEEP: u64 = 200 * 1024 * 1024
+priv const JOURNAL: str = "/var/log/journal"
+priv const CRASHES: str = "/var/lib/systemd/coredump"
+priv const PACKAGE_CACHE: str = "/var/cache/pacman/pkg"
+
+/// Folders of other systems and stores on other disks, where nothing is a file of yours.
+priv fn foreign_folders() -> Vec<str> {
+    ["Windows", "Program Files", "Program Files (x86)", "ProgramData", "$$Recycle.Bin", "System Volume Information", "SteamLibrary", "steamapps", "usr", "var", "etc", "lib", "boot", "opt", "lost+found"]
+}
+
+/// Caches outside `~/.cache`: the path under home, its name, a note, and whether it is easy to get back.
+priv fn known_caches() -> Vec<(str, str, str, bool)> {
+    [
+        (".npm/_cacache", "npm downloads", "", true)
+        (".cargo/registry/cache", "Cargo downloads", "", true)
+        (".cargo/registry/src", "Cargo unpacked sources", "", true)
+        (".gradle/caches", "Gradle caches", "next build downloads again", true)
+        (".bun/install/cache", "Bun downloads", "", true)
+        ("go/pkg/mod", "Go modules", "next build downloads again", true)
+        (".local/share/Trash", "Trash", "gone for good", false)
+    ]
+}
+
+/// Caches that cost a long download or hold more than copies.
+priv fn cache_note(name: str) -> Option<str> {
+    match name {
+        "huggingface" | "torch" | "whisper" => .Some("AI models, a long download")
+        "ms-playwright" | "puppeteer" | "electron" => .Some("browsers for tests, a long download")
+        "blood" => .Some("the Blood compiler's store; garbage itself builds with it")
+        "wine" | "winetricks" | "lutris" => .Some("installers, some hard to find again")
+        _ => .None
+    }
+}
+
+/// The folders under home that are yours, not a program's.
+priv fn visible(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(home) ?? [] { if e.kind == .Dir && !e.name.starts_with(".") && e.name != "go" { out.push(std.path.join(home, e.name)) } }
+    out
+}
+
+/// Other disks in `/proc/mounts`. Network drives are left out: reading them all can take hours.
+pub fn other_disks(mounts: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in mounts.lines() {
+        let w = line.split(" ")
+        if w.len() < 4 || !w[0].starts_with("/dev/") || w[0].starts_with("/dev/loop") { continue }
+        let at = w[1].replace("\\040", " ")
+        let mine = at == "/" || at == "/home" || at == "/usr" || at == "/var" || at.starts_with("/var/") || at.starts_with("/boot") || at.starts_with("/efi") || at.starts_with("/nix")
+        if !mine && !out.contains(at) { out.push(at) }
+    }
+    out
+}
+
+priv fn du(paths: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = ["du", "-s", "-x", "-0", "-B1", "--"]
+    for p in paths { argv.push(p.clone()) }
+    argv
+}
+
+/// The commands that look through the machine. They only read.
+pub fn scan_wants(home: str) -> Vec<Want> needs { std.sys.Fs } {
+    let out: Vec<Want> = [
+        Want { task: .Scan(.OldVersions), argv: ["env", "LC_ALL=C", "paccache", "-dk2"] }
+        Want { task: .Scan(.Leftovers), argv: ["env", "LC_ALL=C", "paccache", "-duk0"] }
+        Want { task: .Scan(.Logs), argv: du([JOURNAL, CRASHES]) }
+    ]
+    let caches: Vec<str> = []
+    for e in std.sys.Fs.list("$home/.cache") ?? [] { if e.kind == .Dir { caches.push("$home/.cache/${e.name}") } }
+    for c in known_caches() { if std.sys.Fs.exists("$home/${c.0}") ?? false { caches.push("$home/${c.0}") } }
+    if caches.len() > 0 { out.push(Want { task: .Scan(.Caches), argv: du(caches) }) }
+
+    let mine = visible(home)
+    if mine.len() > 0 {
+        let argv: Vec<str> = ["find"]
+        for p in mine { argv.push(p.clone()) }
+        for w in ["-xdev", "-maxdepth", "7", "-name", ".git", "-prune", "-o", "-type", "d", "(", "-name", "node_modules", "-o", "-name", "target", "-o", "-name", ".next", ")", "-print0", "-prune"] { argv.push(w.clone()) }
+        out.push(Want { task: .Scan(.Builds), argv })
+    }
+    let places = mine.clone()
+    for p in ["/srv", "/var/tmp"] { if std.sys.Fs.exists(p) ?? false { places.push(p.clone()) } }
+    out.push(Want { task: .Scan(.Files), argv: find_files(places, []) })
+    let disks = other_disks(std.sys.Fs.read_text("/proc/mounts") ?? "")
+    if disks.len() > 0 { out.push(Want { task: .Scan(.Files), argv: find_files(disks, foreign_folders()) }) }
+    out
+}
+
+/// Finds big files that were neither changed nor read for a long time.
+priv fn find_files(places: Vec<str>, skip: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = ["find"]
+    for p in places { argv.push(p.clone()) }
+    for w in ["-xdev", "(", "-name", ".git", "-o", "-name", "node_modules", "-o", "-name", ".Trash*"] { argv.push(w.clone()) }
+    for name in skip { for w in ["-o", "-name"] { argv.push(w.clone()) }; argv.push(name.clone()) }
+    for w in [")", "-prune", "-o", "-type", "f", "-size", "+${BIG_FILE / 1024}k", "-mtime", "+$QUIET_DAYS", "-atime", "+$QUIET_DAYS", "-printf", "%s\\t%A@\\t%p\\0"] { argv.push(w.clone()) }
+    argv
+}
+
+/// The size in `==> finished dry run: 306 candidates (disk space saved: 3.61 GiB)`.
+pub fn paccache_size(text: str) -> u64 {
+    let key = "disk space saved: "
+    let at = (text.find(key) ?? return 0) + key.len()
+    let end = text.find_from(")", at) ?? return 0
+    parse_size(text[at..end])
+}
+
+/// The `size TAB path NUL` records of `du -0`.
+pub fn parse_du(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for r in text.split("\0") {
+        let at = r.find("\t") ?? continue
+        let n = std.num.parse_u64(r[..at].trim()) ?? continue
+        out.push((n, r[at + 1..].clone()))
+    }
+    out
+}
+
+/// The answer to one look, as things to clean and commands that find out more.
+pub struct Finding { pub junk: Vec<Junk> = [], pub wants: Vec<Want> = [] }
+
+priv fn leaf(path: str) -> str { let at = path.rfind("/") ?? return path.clone(); path[at + 1..].clone() }
+priv fn short(home: str, path: str) -> str { if path.starts_with("$home/") { "~${path[home.len()..]}" } else { path.clone() } }
+
+/// Folders that were found, with their sizes and the last change around them, until both are known.
+pub struct Builds { pub sizes: Option<Vec<(u64, str)>> = .None, pub ages: Option<Map<str, i64>> = .None }
+
+pub fn read_look(look: Look, text: str, home: str, now: i64, mut builds: Builds) -> Finding needs { std.sys.Fs } {
+    let f = Finding {}
+    match look {
+        .OldVersions => {
+            let n = paccache_size(text)
+            if n >= SMALL { f.junk.push(Junk { group: .System, title: "Old package versions", note: "keeps the last two of each in $PACKAGE_CACHE", size: n, act: .Ask(["sudo", "paccache", "-rk2"]) }) }
+        }
+        .Leftovers => {
+            let n = paccache_size(text)
+            if n >= SMALL { f.junk.push(Junk { group: .System, title: "Downloads of removed packages", note: PACKAGE_CACHE, size: n, act: .Ask(["sudo", "paccache", "-ruk0"]) }) }
+        }
+        .Logs => for (n, path) in parse_du(text) {
+            if path == JOURNAL && n > JOURNAL_KEEP + SMALL { f.junk.push(Junk { group: .System, title: "Old system logs", note: "keeps the newest ${size_text(JOURNAL_KEEP)}", size: n - JOURNAL_KEEP, act: .Ask(["sudo", "journalctl", "--vacuum-size=200M"]) }) }
+            if path == CRASHES && n >= SMALL { f.junk.push(Junk { group: .System, title: "Crash dumps", note: path.clone(), size: n, act: .Ask(["sudo", "find", CRASHES, "-type", "f", "-delete"]) }) }
+        }
+        .Caches => for (n, path) in parse_du(text) {
+            if n < SMALL { continue }
+            let j = Junk { group: .Caches, title: leaf(path), note: short(home, path), size: n, act: .Erase(path.clone()) }
+            if path.starts_with("$home/.cache/") {
+                if cache_note(j.title) is .Some(why) { j.note = why; j.easy = false }
+            } else {
+                for (rel, title, note, easy) in known_caches() {
+                    if path != "$home/$rel" { continue }
+                    j.title = title.clone()
+                    if note.len() > 0 { j.note = note.clone() }
+                    j.easy = easy
+                }
+                // Go keeps its modules read-only, and the trash has its own list of what is in it.
+                if path == "$home/go/pkg/mod" { j.act = .Tool(["go", "clean", "-modcache"]) }
+                if path == "$home/.local/share/Trash" { j.act = .Tool(["gio", "trash", "--empty"]) }
+            }
+            f.junk.push(move j)
+        }
+        .Builds => {
+            let dirs: Vec<str> = []
+            let ages: Vec<str> = ["find"]
+            for path in text.split("\0") {
+                let project = std.path.parent(path) ?? continue
+                let mark = if leaf(path) == "target" { "Cargo.toml" } else { "package.json" }
+                if !(std.sys.Fs.exists("$project/$mark") ?? false) { continue }
+                dirs.push(path.clone())
+                if !ages.contains(project) { ages.push(project) }
+            }
+            if dirs.len() == 0 { return f }
+            for w in ["-xdev", "-maxdepth", "6", "(", "-name", "node_modules", "-o", "-name", "target", "-o", "-name", ".next", ")", "-prune", "-o", "-type", "f", "-printf", "%T@\\t%H\\0"] { ages.push(w.clone()) }
+            f.wants.push(Want { task: .Scan(.BuildAges), argv: ages })
+            f.wants.push(Want { task: .Scan(.BuildSizes), argv: du(dirs) })
+        }
+        .BuildAges => {
+            let m = Map.new<str, i64>()
+            for r in text.split("\0") {
+                let at = r.find("\t") ?? continue
+                let t = whole_seconds(r[..at]) ?? continue
+                let project = r[at + 1..].clone()
+                if t > (m.lookup(project) ?? 0) { m.insert(project, t) }
+            }
+            builds.ages = .Some(move m)
+            f.junk = builds.quiet(home, now)
+        }
+        .BuildSizes => { builds.sizes = .Some(parse_du(text)); f.junk = builds.quiet(home, now) }
+        .Files => for r in text.split("\0") {
+            let c = r.split("\t")
+            if c.len() < 3 { continue }
+            let n = std.num.parse_u64(c[0]) ?? continue
+            let t = whole_seconds(c[1]) ?? continue
+            let path = r[c[0].len() + c[1].len() + 2..].clone()
+            f.junk.push(Junk { group: .Files, title: leaf(path), note: "${ago(days_between(t, now))} · ${short(home, std.path.parent(path) ?? "/")}", size: n, act: .Trash(path), easy: false })
+        }
+    }
+    f
+}
+
+/// The whole part of a time such as `1783951336.4635`.
+priv fn whole_seconds(s: str) -> Option<i64> { let end = s.find(".") ?? s.len(); .Some(std.num.parse_i64(s[..end]) ?? return .None) }
+
+priv fn Builds.quiet(b: Builds, home: str, now: i64) -> Vec<Junk> {
+    let out: Vec<Junk> = []
+    if b.sizes is .Some(sizes) {
+        if b.ages is .Some(ages) {
+            for (n, path) in sizes {
+                let project = std.path.parent(path) ?? continue
+                // Without a known age the project may be in use.
+                let .Some(t) = ages.lookup(project) else { continue }
+                let days = days_between(t, now)
+                if n < SMALL || days < QUIET_DAYS { continue }
+                out.push(Junk { group: .Builds, title: "${leaf(project)}/${leaf(path)}", note: "last change ${ago(days)} · ${short(home, project)}", size: n, act: .Erase(path.clone()) })
+            }
+        }
+    }
+    out
+}
+
+/// The last check before a folder is deleted for good: only caches and build folders in your home,
+/// written out in full, ever pass.
+pub fn may_erase(path: str, home: str) -> bool {
+    if home.len() < 2 || !home.starts_with("/") || !path.starts_with("$home/") { return false }
+    let rel = path[home.len() + 1..].clone()
+    let parts = rel.split("/")
+    for p in parts { if p.len() == 0 || p == "." || p == ".." { return false } }
+    if path.contains("\u{fffd}") { return false }
+    if parts[0] == ".cache" { return parts.len() == 2 }
+    for c in known_caches() { if c.0 == rel { return true } }
+    let last = parts[parts.len() - 1].clone()
+    parts.len() >= 2 && !parts[0].starts_with(".") && (last == "node_modules" || last == "target" || last == ".next")
+}
+
+/// The command that cleans `j` out of sight; `None` when it needs the terminal or is not allowed.
+pub fn Junk.quiet_command(j: Junk, home: str) -> Option<Vec<str>> {
+    match j.act {
+        .Erase(p) => if may_erase(p, home) { .Some(["rm", "-rf", "--one-file-system", "--", p.clone()]) } else { .None }
+        .Trash(p) => if p.starts_with("/") && !p.contains("\u{fffd}") { .Some(["gio", "trash", "--", p.clone()]) } else { .None }
+        .Tool(argv) => .Some(argv.clone())
+        .Ask(_) => .None
+    }
+}

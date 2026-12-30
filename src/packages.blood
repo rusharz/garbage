@@ -1,0 +1,186 @@
+/// What is installed, from pacman's own database and from Flatpak.
+namespace garbage
+
+@derive(Copy, Eq)
+pub enum Source { Repo, Aur, Flatpak, Runtime }
+
+pub fn Source.label(s: Source) -> str { match s { .Repo => "repo", .Aur => "AUR", .Flatpak => "flatpak", .Runtime => "runtime" } }
+
+/// How a package stands to the others.
+@derive(Copy, Eq)
+pub enum Need {
+    /// Another package needs it, or offers more with it.
+    Needed
+    /// You asked for it, and nothing else needs it.
+    Leaf
+    /// It came along for another package that is gone or no longer needs it.
+    Orphan
+}
+
+/// When a package's own files were last read. Times are in seconds.
+@derive(Copy, Eq)
+pub enum Use { Unknown, Never, Opened(i64) }
+
+pub struct Package {
+    /// What the package manager calls it: a pacman name or a Flatpak ref.
+    pub id: str
+    pub name: str
+    pub version: str
+    pub about: str = ""
+    pub size: u64 = 0
+    /// When this version was put in place.
+    pub installed: i64 = 0
+    pub source: Source = .Repo
+    pub need: Need = .Needed
+    pub used: Use = .Unknown
+    /// The version an update would bring; empty when there is none.
+    pub next: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Verdict {
+    Keep
+    Orphan
+    /// Nothing needs it, but it was opened lately.
+    BusyOrphan(u64)
+    /// Not opened in all the days since it was installed or updated.
+    Never(u64)
+    /// Last opened this many days ago.
+    Idle(u64)
+}
+
+/// Whether, and why, a package looks unused after `limit` days.
+pub fn Package.verdict(p: Package, now: i64, limit: u64) -> Verdict {
+    if p.source == .Runtime || p.need == .Needed || is_system(p.name) { return .Keep }
+    if p.need == .Orphan {
+        if p.used is .Opened(t) { let d = days_between(t, now); if d < limit { return .BusyOrphan(d) } }
+        return .Orphan
+    }
+    match p.used {
+        .Unknown => .Keep
+        .Never => { let d = days_between(p.installed, now); if d >= limit { .Never(d) } else { .Keep } }
+        .Opened(t) => { let d = days_between(t, now); if d >= limit { .Idle(d) } else { .Keep } }
+    }
+}
+
+/// Parts of the system that work without being opened by hand, or that a rescue needs.
+pub fn is_system(name: str) -> bool {
+    for start in [
+        "linux", "systemd", "pacman", "grub", "nvidia", "lib32-nvidia", "mesa", "lib32-mesa", "vulkan-", "lib32-vulkan-", "xf86-"
+        "pipewire", "wireplumber", "networkmanager", "bluez", "cups", "amd-ucode", "intel-ucode", "intel-media", "libva", "plymouth"
+    ] { if name.starts_with(start) { return true } }
+    for end in ["-keyring", "-firmware", "-dkms", "-mirrorlist"] { if name.ends_with(end) { return true } }
+    let exact: Vec<str> = [
+        "base", "base-devel", "sudo", "opendoas", "yay", "yay-bin", "paru", "paru-bin", "efibootmgr", "mkinitcpio", "dracut", "refind", "limine"
+        "os-prober", "cryptsetup", "lvm2", "mdadm", "btrfs-progs", "e2fsprogs", "xfsprogs", "dosfstools", "ntfs-3g", "exfatprogs", "f2fs-tools"
+        "iwd", "wpa_supplicant", "dhcpcd", "openssh", "polkit", "zram-generator", "tlp", "power-profiles-daemon", "ufw", "firewalld", "fwupd"
+        "flatpak", "timeshift", "snapper", "sof-firmware", "alsa-utils", "man-db", "man-pages"
+    ]
+    exact.contains(name)
+}
+
+/// The first line under `%key%` in a file of pacman's database.
+pub fn db_field(text: str, key: str) -> str {
+    let head = "%$key%\n"
+    let at = (text.find(head) ?? return "") + head.len()
+    let end = text.find_from("\n", at) ?? text.len()
+    text[at..end].clone()
+}
+
+pub fn parse_desc(text: str) -> Option<Package> {
+    let name = db_field(text, "NAME")
+    if name.len() == 0 { return .None }
+    .Some(Package {
+        id: name.clone(), name, version: db_field(text, "VERSION"), about: db_field(text, "DESC")
+        size: std.num.parse_u64(db_field(text, "SIZE")) ?? 0
+        installed: std.num.parse_i64(db_field(text, "INSTALLDATE")) ?? 0
+    })
+}
+
+/// `flatpak list --columns=ref,name,version,size,runtime`: applications have a runtime.
+pub fn parse_flatpaks(text: str) -> Vec<Package> {
+    let out: Vec<Package> = []
+    for line in text.lines() {
+        let c = line.split("\t")
+        if c.len() < 5 || !c[0].contains("/") { continue }
+        let app = c[4].trim().len() > 0
+        out.push(Package {
+            id: c[0].clone(), name: c[1].clone(), version: c[2].clone(), size: parse_size(c[3])
+            source: if app { .Flatpak } else { .Runtime }, need: if app { .Leaf } else { .Needed }
+            about: if app { "Flatpak application ${flatpak_app(c[0])}" } else { "Shared by Flatpak applications" }
+        })
+    }
+    out
+}
+
+/// `org.gimp.GIMP` of `org.gimp.GIMP/x86_64/stable`.
+pub fn flatpak_app(id: str) -> str { let end = id.find("/") ?? id.len(); id[..end].clone() }
+
+/// Lines such as `bash 5.3-1 -> 5.3-2`, by name.
+pub fn parse_updates(text: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for line in text.lines() {
+        let w = line.trim().split(" ")
+        if w.len() >= 4 && w[2] == "->" { out.insert(w[0].clone(), w[3].clone()) }
+    }
+    out
+}
+
+/// `flatpak remote-ls --updates --columns=ref,version`, by ref without its `app/` or `runtime/`.
+pub fn parse_flatpak_updates(text: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for line in text.lines() {
+        let c = line.split("\t")
+        let id = c[0].trim()
+        for kind in ["app/", "runtime/"] { if id.starts_with(kind) { id = id[kind.len()..].clone() } }
+        if !id.contains("/") { continue }
+        let v = if c.len() > 1 { c[1].trim() } else { "" }
+        out.insert(id, if v.len() > 0 { v } else { "newer build" })
+    }
+    out
+}
+
+priv fn words(out: std.sys.Output) -> Set<str> {
+    let s = Set.new<str>()
+    for l in out.stdout.lines() { if l.len() > 0 { let _ = s.insert(l.trim()) } }
+    s
+}
+
+/// A command that keeps what it prints. (`std.sys.argv_command` drops it.)
+fn command_of(argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    cmd
+}
+
+pub const PACMAN_DB: str = "/var/lib/pacman/local"
+
+/// Reads every installed package. Nothing is changed and no root is needed.
+pub fn read_packages(home: str) -> Vec<Package> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let asks: Vec<std.sys.Command> = [
+        command_of(["pacman", "-Qqt"]), command_of(["pacman", "-Qqdt"]), command_of(["pacman", "-Qqm"])
+        command_of(["env", "LC_ALL=C", "flatpak", "list", "--columns=ref,name,version,size,runtime"])
+    ]
+    let said = std.sys.run_batch(asks, 4) ?? []
+    let out: Vec<Package> = []
+    if said.len() < 4 { return out }
+    let (leaves, orphans, foreign) = (words(said[0]), words(said[1]), words(said[2]))
+    let watched = access_times_work(std.sys.Fs.read_text("/proc/mounts") ?? "")
+    for e in std.sys.Fs.list(PACMAN_DB) ?? [] {
+        if e.kind != .Dir { continue }
+        let dir = std.path.join(PACMAN_DB, e.name)
+        let text = std.sys.Fs.read_text(std.path.join(dir, "desc")) ?? continue
+        let .Some(p) = parse_desc(text) else { continue }
+        if foreign.contains(p.name) { p.source = .Aur }
+        p.need = if orphans.contains(p.name) { .Orphan } else if leaves.contains(p.name) { .Leaf } else { .Needed }
+        if watched && p.need != .Needed { p.used = last_opened(std.sys.Fs.read_text(std.path.join(dir, "files")) ?? "", p.installed) }
+        out.push(move p)
+    }
+    for p in parse_flatpaks(said[3].stdout) {
+        let q = p.clone()
+        if q.source == .Flatpak { q.used = flatpak_use(home, flatpak_app(q.id)) }
+        out.push(move q)
+    }
+    out.sort_by({ (x: Package, y: Package) -> std.Ordering => x.name.lower().cmp(y.name.lower()) })
+    out
+}

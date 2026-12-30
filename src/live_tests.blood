@@ -1,0 +1,24 @@
+namespace garbage
+
+priv fn pacman_lines(flag: str) -> u64 needs { std.sys.Process } {
+    let out = std.sys.Process.run(command_of(["pacman", flag.clone()])) ?? return 0
+    out.stdout.lines().len()
+}
+
+/// Reads this computer, changes nothing, and compares with what pacman says itself.
+@tag("live")
+test "live: the loader agrees with pacman" {
+    provide { std.sys.Host, std.os.Libc } {
+        let l = read_packages(std.sys.Env.var("HOME") ?? "/")
+        let (all, orphans, foreign) = (0u64, 0u64, 0u64)
+        for p in l {
+            if p.source == .Flatpak || p.source == .Runtime { continue }
+            all += 1
+            if p.need == .Orphan { orphans += 1 }
+            if p.source == .Aur { foreign += 1 }
+        }
+        assert all == pacman_lines("-Qq")
+        assert orphans == pacman_lines("-Qqdt")
+        assert foreign == pacman_lines("-Qqm")
+    }
+}

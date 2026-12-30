@@ -1,0 +1,70 @@
+/// Commands that run out of sight, a few at a time, while the screen stays alive.
+namespace garbage
+
+/// As many commands at once as leave a small machine usable.
+priv const AT_ONCE: u64 = 4
+/// The status of a command that did not start or did not end by itself.
+priv const FAILED: u8 = 255
+priv const MOST_OUTPUT: u64 = 64 * 1024 * 1024
+
+struct Job { task: Task, scan: u64, child: std.sys.IoChild, said: std.bytes.Bytes, done: bool = false }
+
+pub struct Pool { waiting: Vec<Want> = [], running: Vec<Job> }
+
+/// What a command said, and whether it ended well.
+pub struct Answer { pub task: Task, pub scan: u64 = 0, pub code: u8 = 0, pub text: str }
+
+pub fn Answer.ok(r: Answer) -> bool { r.code == 0 }
+
+fn Pool.new() -> Pool { Pool { running: std.Vec.new_linear<Job>() } }
+
+fn Pool.busy(p: Pool) -> bool { p.waiting.len() > 0 || p.running.len_linear() > 0 }
+
+priv fn start(w: Want) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command_of(w.argv)
+    let o = std.sys.SpawnOptions.piped()
+    o.stdin = .Null
+    // Why pacman refuses is said on the error stream; elsewhere that is only noise.
+    o.stderr = if w.task is .Preview(_) | .Clean(_) { .MergeStdout } else { .Null }
+    std.sys.spawn_io(cmd, o)?
+}
+
+/// Starts what there is room for, reads what was said, and returns the commands that ended.
+fn Pool.tick(mut p: Pool) -> Vec<Answer> needs { std.sys.Process } {
+    let out: Vec<Answer> = []
+    while p.waiting.len() > 0 && p.running.len_linear() < AT_ONCE {
+        let w = p.waiting[0].clone()
+        p.waiting = p.waiting.slice(1, p.waiting.len())
+        try {
+            let child = start(w)?
+            p.running.push_linear(Job { task: w.task, scan: w.scan, child: move child, said: std.bytes.Bytes.new() })
+        } catch { e => out.push(Answer { task: w.task, scan: w.scan, code: FAILED, text: "$e" }) }
+    }
+    for i in 0..p.running.len_linear() {
+        loop {
+            let n = try { p.running[i].child.read_stdout_within(mut p.running[i].said, 0)? } catch {
+                std.sys.IoError { kind, .. } => { if !(kind is .TimedOut | .WouldBlock) { p.running[i].done = true }; break }
+            }
+            if n == 0 || p.running[i].said.len() > MOST_OUTPUT { p.running[i].done = true; break }
+        }
+    }
+    let keep = std.Vec.new_linear<Job>()
+    loop {
+        let j = try { p.running.pop_linear()? } catch { std.NotFound => break }
+        if !j.done { keep.push_linear(move j); continue }
+        let Job { task, scan, child, said, .. } = j
+        let code: u8 = try { if child.close_exit()? is .Code { code } { code } else { FAILED } } catch { std.sys.IoError { .. } => FAILED }
+        out.push(Answer { task, scan, code, text: std.text.from_utf8_lossy(said.view_of()) })
+    }
+    loop {
+        let j = try { keep.pop_linear()? } catch { std.NotFound => break }
+        p.running.push_linear(move j)
+    }
+    keep.drain_with({ move j => { let Job { child, .. } = j; child.abort() } })
+    out
+}
+
+fn Pool.close(move p: Pool) needs { std.sys.Process } {
+    let Pool { running, .. } = p
+    running.drain_with({ move j => { let Job { child, .. } = j; child.abort() } })
+}

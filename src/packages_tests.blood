@@ -1,0 +1,77 @@
+namespace garbage
+
+priv const NOW: i64 = 1_800_000_000
+
+priv fn pkg(name: str, need: Need, installed_days: i64, used: Use) -> Package {
+    Package { id: name.clone(), name: name.clone(), version: "1-1", size: 1000, need, installed: NOW - installed_days * DAY, used }
+}
+
+test "a package is unused only when nothing needs it and nobody opened it for long enough" {
+    assert pkg("gimp", .Leaf, 100, .Never).verdict(NOW, 60) == .Never(100)
+    assert pkg("gimp", .Leaf, 10, .Never).verdict(NOW, 60) == .Keep
+    assert pkg("gimp", .Leaf, 300, .Opened(NOW - 70 * DAY)).verdict(NOW, 60) == .Idle(70)
+    assert pkg("gimp", .Leaf, 300, .Opened(NOW - 5 * DAY)).verdict(NOW, 60) == .Keep
+    assert pkg("libfoo", .Needed, 300, .Never).verdict(NOW, 60) == .Keep
+    assert pkg("ttf-font", .Leaf, 300, .Unknown).verdict(NOW, 60) == .Keep
+}
+
+test "an orphan that is in use is told apart" {
+    assert pkg("go", .Orphan, 100, .Opened(NOW - 2 * DAY)).verdict(NOW, 60) == .BusyOrphan(2)
+    assert pkg("nasm", .Orphan, 1, .Never).verdict(NOW, 60) == .Orphan
+}
+
+test "the system is never offered" {
+    for name in ["linux", "linux-zen", "base", "sudo", "grub", "nvidia-utils", "archlinux-keyring", "amd-ucode", "yay"] {
+        assert pkg(name, .Leaf, 900, .Never).verdict(NOW, 30) == .Keep
+        assert pkg(name, .Orphan, 900, .Never).verdict(NOW, 30) == .Keep
+    }
+    assert !is_system("gimp")
+}
+
+test "reads pacman's database" {
+    let .Some(p) = parse_desc("%NAME%\nbash\n\n%VERSION%\n5.3-1\n\n%DESC%\nThe shell\n\n%INSTALLDATE%\n1794823066\n\n%SIZE%\n10055840\n\n") else { assert false; return }
+    assert p.name == "bash" && p.version == "5.3-1" && p.about == "The shell"
+    assert p.size == 10055840 && p.installed == 1794823066
+    assert parse_desc("nonsense") is .None
+}
+
+test "reads flatpaks and tells applications from runtimes" {
+    let l = parse_flatpaks("com.obs.Studio/x86_64/stable\tOBS\t32.2\t528.5\u{a0}MB\torg.kde.Platform/x86_64/6\norg.kde.Platform/x86_64/6\tKDE\t6\t1.2 GB\t\n")
+    assert l.len() == 2
+    assert l[0].source == .Flatpak && l[0].size == 528500000 && l[0].need == .Leaf
+    assert l[1].source == .Runtime && l[1].need == .Needed
+    assert flatpak_app(l[0].id) == "com.obs.Studio"
+}
+
+test "reads updates" {
+    let m = parse_updates("bash 5.3-1 -> 5.3-2\nyay-pkg 1-1 -> 2-1 [8d]\nnoise\n")
+    assert m.len() == 2 && (m.lookup("bash") ?? "") == "5.3-2" && (m.lookup("yay-pkg") ?? "") == "2-1"
+    let f = parse_flatpak_updates("app/com.obs.Studio/x86_64/stable\t33\nruntime/org.kde/x86_64/6\t\n")
+    assert (f.lookup("com.obs.Studio/x86_64/stable") ?? "") == "33"
+    assert (f.lookup("org.kde/x86_64/6") ?? "") == "newer build"
+}
+
+test "judges by access times, with time for the installation itself" {
+    assert judge(.None, 100) == .Unknown
+    assert judge(.Some(1000), 1000) == .Never
+    assert judge(.Some(1300), 1000) == .Never
+    assert judge(.Some(90_000), 1000) == .Opened(90_000)
+}
+
+test "only programs and libraries count as opened" {
+    for f in ["usr/bin/gimp", "opt/zoom/zoom", "usr/lib/libz.so.1", "usr/lib/python3/x.py"] { assert is_evidence(f) }
+    for f in ["usr/bin/", "usr/share/man/man1/a.1.gz", "usr/share/applications/a.desktop", "etc/a.conf"] { assert !is_evidence(f) }
+}
+
+test "a disk without access times is noticed" {
+    assert access_times_work("/dev/sda2 / ext4 rw,relatime 0 0\n")
+    assert !access_times_work("/dev/sda2 / ext4 rw,noatime 0 0\n")
+    assert !access_times_work("/dev/a / ext4 rw,relatime 0 0\n/dev/b /usr btrfs rw,noatime 0 0\n")
+}
+
+test "sizes and ages" {
+    assert size_text(512) == "512 B" && size_text(1536) == "1.5 KiB" && size_text(3 * 1024 * 1024 * 1024) == "3.0 GiB"
+    assert size_text(250 * 1024 * 1024) == "250 MiB"
+    assert parse_size("3.00 GiB") == 3 * 1024 * 1024 * 1024 && parse_size("nothing") == 0
+    assert ago(0) == "today" && ago(1) == "1 day ago" && ago(90) == "3 months ago"
+}
